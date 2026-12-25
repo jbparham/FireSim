@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fireplace</title>
+<meta name="claude:search" content="A realistic log fire that fills the whole screen, made for a TV. Simulated flames light a brick firebox, charred logs, glowing embers and rising sparks, with crackling sound. Press OK or click for full screen and sound; arrow keys change flame size and volume. Also known as a yule log, virtual fireplace or fire screensaver.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#000000">
+<style>
+:root{color-scheme:dark}
+html,body{margin:0;height:100%;background:#000;overflow:hidden}
+body{font:500 clamp(16px,1.5vw,34px)/1.4 "Avenir Next","Segoe UI",Roboto,system-ui,sans-serif;color:#f6dcc0;cursor:default;-webkit-user-select:none;user-select:none}
+body.idle{cursor:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#hint,#level{position:fixed;left:50%;transform:translateX(-50%);transition:opacity .9s;pointer-events:none;text-align:center;text-shadow:0 1px 8px #000,0 0 2px #000}
+#hint{bottom:5vh;width:min(90vw,48em)}
+#hint b{display:block;font-size:1.25em;font-weight:600;color:#fff0dc}
+#level{top:6vh;opacity:0}
+.gone{opacity:0!important}
+#fail{position:fixed;inset:0;display:none;place-content:center;padding:8vw;text-align:center}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="A log fire burning in a brick fireplace" role="img"></canvas>
+<div id="level" role="status"></div>
+<div id="hint"><b>Press OK or click for full screen and sound</b>Up and down: flame size. Left and right: volume. M: mute.</div>
+<div id="fail"></div>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const canvas = $('c');
+const gl = canvas.getContext('webgl2', {alpha:false, antialias:false, powerPreference:'high-performance'});
+const fail = msg => { $('fail').style.display = 'grid'; $('fail').textContent = msg; $('hint').className = 'gone'; };
+
+/* ------------------------------------------------------------------ GLSL */
+
+const HEAD = `#version 300 es
+precision highp float; precision highp int; precision highp sampler2D;
+`;
+const VS = HEAD + `out vec2 uv; void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=vec4(p*2.-1.,0,1);} `;
+
+const NOISE = `
+float h11(float n){ return fract(sin(n*127.1)*43758.5453); }
+float h13(vec3 p){ p=fract(p*.1031); p+=dot(p,p.zyx+31.32); return fract((p.x+p.y)*p.z); }
+vec2 h22(vec2 p){ vec3 q=fract(p.xyx*vec3(.1031,.1030,.0973)); q+=dot(q,q.yzx+33.33); return fract((q.xx+q.yz)*q.zy); }
+float ns(vec3 p){ vec3 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(mix(h13(i),h13(i+vec3(1,0,0)),f.x),mix(h13(i+vec3(0,1,0)),h13(i+vec3(1,1,0)),f.x),f.y),
+             mix(mix(h13(i+vec3(0,0,1)),h13(i+vec3(1,0,1)),f.x),mix(h13(i+vec3(0,1,1)),h13(i+vec3(1,1,1)),f.x),f.y),f.z); }
+float fbm(vec3 p){ float a=.5,s=0.; for(int i=0;i<4;i++){ s+=a*ns(p); p=p*2.03+7.1; a*=.5; } return s; }
+`;
+
+// Camera shared by the bake, the compositor and the sparks.
+const CAM = `
+uniform vec2 uRes;
+const vec3 RO=vec3(0.,1.02,4.6);
+const vec3 FW=normalize(vec3(0.,.74,0.)-RO);
+const vec3 UP=vec3(0.,-FW.z,FW.y);
+float tanF(){ return .222*max(1.,1.55/(uRes.x/uRes.y)); }
+vec3 rayDir(vec2 px){ vec2 q=(2.*px-uRes)/uRes.y*tanF(); return normalize(FW+vec3(q.x,0,0)+UP*q.y); }
+`;
+
+/* The hearth. It never moves, so it is path-marched once, over a few dozen
+   passes, into textures: colour, light received from each part of the fire, depth. */
+const BAKE = HEAD + NOISE + CAM + `
+uniform float uSeed;
+layout(location=0) out vec4 o0; layout(location=1) out vec4 o1; layout(location=2) out vec4 o2;
+
+float seg(vec2 p,vec2 a,vec2 b){ vec2 q=p-a,d=b-a; return length(q-d*clamp(dot(q,d)/dot(d,d),0.,1.)); }
+
+// bricks: x = face mask, yz = brick id
+vec3 brick(vec2 p,vec2 size){
+  p/=size; float row=floor(p.y); p.x+=.5*mod(row,2.)+.07*(h11(row)-.5);
+  vec2 id=vec2(floor(p.x),row), f=(fract(p)-.5)*size;
+  f+= (vec2(ns(vec3(p*9.,1.)),ns(vec3(p*9.,5.)))-.5)*.007+(vec2(ns(vec3(p*38.,2.)),ns(vec3(p*38.,6.)))-.5)*.007;
+  vec2 q=abs(f)-size*.5+.026; float d=length(max(q,0.))+min(max(q.x,q.y),0.);
+  return vec3(1.-smoothstep(-.010,.014,d),id);
+}
+vec2 wallUV(vec3 p,out vec2 size){
+  size=vec2(.70,.215);
+  float w=1.62-.2*(.35-p.z);
+  if(p.z>.345){ if(p.y>1.60&&abs(p.x)<1.9){ size=vec2(.46,.2); return p.yx+vec2(.31,.1);} return p.xy+vec2(.2,0.); }
+  if(abs(p.x)>w-.06&&p.z>-1.07) return p.zy+vec2(.13,0.);
+  return p.xy;
+}
+float wallD(vec3 p){
+  float w=1.62-.2*(.35-p.z);
+  float cav=max((abs(p.x)-w)*.98,-(p.z+1.1));
+  float d=max(p.z-.35,-cav);
+  vec3 q=vec3(0.,1.66-.05*p.x*p.x-p.y,max(p.z-.35,.02-p.z));
+  return min(d,max(q.y,q.z));
+}
+// logs: a, b, radius, seed
+const int NL=5;
+void logI(int i,out vec3 a,out vec3 b,out float r){
+  if(i==0){a=vec3(-1.12,.43,-.40);b=vec3(1.05,.41,-.46);r=.205;}
+  else if(i==1){a=vec3(-.98,.375,.06);b=vec3(.93,.385,.10);r=.165;}
+  else if(i==2){a=vec3(-.80,.60,.20);b=vec3(.42,.80,-.42);r=.128;}
+  else if(i==3){a=vec3(.86,.585,.17);b=vec3(-.14,.90,-.30);r=.108;}
+  else {a=vec3(.30,.63,-.30);b=vec3(1.02,.66,-.40);r=.09;}
+}
+vec4 gC,cellv;   // log surface detail: x = ash rim, y = per-block random, z = wood grain, w = how charred
+// returns distance; info = (along, radial fraction, fissure, end cap)
+float logD(vec3 p,int i,bool fine,out vec4 info){
+  vec3 a,b; float r; logI(i,a,b,r);
+  float L=length(b-a); vec3 ax=(b-a)/L, u=normalize(cross(ax,vec3(.13,1,.21))), v=cross(ax,u);
+  vec3 q=p-a; float h=dot(q,ax); vec2 c=vec2(dot(q,u),dot(q,v));
+  float s=float(i)*13.7;
+  c+=.035*vec2(sin(h*2.3+s),cos(h*1.9+s));
+  float rad=length(c), cap=abs(h-L*.5)-L*.5;
+  info=vec4(h,rad/r,0.,cap);
+  float dB=max(rad-r*1.16,cap);
+  if(dB>.09) return dB-.04;
+  vec2 n=c/max(rad,.001);
+  float big=ns(vec3(n*1.1,h*1.7+s))-.5;
+  float fis=1.-abs(2.*fbm(vec3(n*r*26.,h*3.2+s))-1.);           // long bark fissures
+  float crs=1.-abs(2.*ns(vec3(n*r*20.+3.,h*15.+s))-1.);         // charcoal cross-cracks
+  float f=smoothstep(.72,.99,fis)+.55*smoothstep(.82,1.,crs);
+  info.z=clamp(f,0.,1.);
+  float rr=r*(1.+.24*big)-.021*f;
+  if(fine){
+    // burnt wood checks into small blocks: long splits along the grain, staggered cross-cracks between them
+    float ch=1.-smoothstep(.44,.80,length((p-vec3(0.,.36,-.10))*vec3(.80,1.05,.9))+(ns(p*4.5+s)-.5)*.75);
+    float N=floor(r*6.2832/.058), wob=ns(vec3(n*2.2,h*3.5+s))-.5, wo2=ns(vec3(n*7.,h*11.+s))-.5;
+    float au=(atan(n.y,n.x)/6.2832+.5)*N+wob*1.8+wo2*.42, row=floor(au), rid=mod(row,N);
+    float ln=.045+.085*h11(rid+s), hu=h/ln+h11(rid*3.1+s)*9.+wo2*.38+wob*.8, col=floor(hu);
+    vec2 fr=.5-abs(fract(vec2(au,hu))-.5); vec2 ed=fr*vec2(.058,ln);
+    vec2 hs=h22(vec2(rid+s,col));
+    float wL=.0022+.0058*h11(rid*1.7+s), wC=.0010+.0048*hs.x*hs.x;
+    float ck=max(1.-smoothstep(wL*.45,wL+.0035,ed.x),(1.-smoothstep(wC*.45,wC+.003,ed.y))*step(.30,hs.y)*(.55+.45*hs.x));
+    // hairline cracks splitting some blocks again
+    float hl=(1.-smoothstep(.0006,.0026,abs(fract(hu)-.5+wo2*.3)*ln))*step(.55,hs.x)*.55; ck=max(ck,hl);
+    float ps=min(ed.x,ed.y);
+    float gr=ns(vec3(n*r*120.,h*5.+s))*.6+ns(vec3(n*r*260.,h*11.+s))*.4;                 // straight fibre
+    float bk=smoothstep(.70,.97,fis)+.35*smoothstep(.85,1.,crs)*step(.5,ns(vec3(n*3.,h*4.+s)));
+    info.z=clamp(mix(bk,ck,ch),0.,1.);
+    rr=r*(1.+.24*big)-mix(.020*bk+.007*(gr-.5),.017*ck-.0045*smoothstep(0.,.018,ps)-.007*(hs.y-.5)*(1.-ck),ch);
+    gC=vec4((1.-ck)*(1.-smoothstep(.003,.014,ps)),hs.x,gr,ch);
+  }
+  if(fine) rr+=.0065*(fbm(vec3(n*r*85.,h*60.+s))-.5);
+  float e=cap+.03*(ns(vec3(c*22.,s))-.5)+.02*sin(atan(c.y,c.x)*3.+s);
+  float dd=rad-rr; float k=.03; float m=clamp(.5+.5*(dd-e)/k,0.,1.);
+  return mix(e,dd,m)+k*m*(1.-m);
+}
+float bedH(vec2 p){ return .17*exp(-p.x*p.x/.85-(p.y+.14)*(p.y+.14)/.16); }
+float coalD(vec3 p,out vec2 id){
+  id=vec2(0); float hb=bedH(p.xz); float base=p.y-hb;
+  if(base>.14) return base-.07;
+  float m=smoothstep(.012,.05,hb);
+  vec2 g=p.xz*10.5, gi=floor(g); float best=base+.012*(1.-ns(p*30.))*m;
+  for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){ vec2 c=gi+vec2(x,y),o=h22(c); vec2 q=(g-c-.15-.7*o)/10.5;
+    float hh=h22(c+7.).x; if(hh>m*1.1-.04) continue; float r=(.028+.034*hh)*mix(.45,1.,m);
+    vec3 e=vec3(q.x,p.y-bedH((c+.15+.7*o)/10.5)-r*.45,q.y); float an=o.x*6.28; e.xz=mat2(cos(an),-sin(an),sin(an),cos(an))*e.xz;
+    e=abs(e)-r*vec3(.75,.5,.55); float d=length(max(e,0.))+min(max(e.x,max(e.y,e.z)),0.)-r*.22;
+    if(d<best){best=d;id=c+1.;} }
+  return best;
+}
+float grateD(vec3 p){
+  float x=p.x-.27*clamp(floor(p.x/.27+.5),-4.,4.);
+  vec2 q=p.zy; float s=min(seg(q,vec2(-.72,.20),vec2(.30,.18)),seg(q,vec2(.30,.18),vec2(.39,.40)));
+  float d=length(vec2(s,x))-.019;
+  d=min(d,length(vec2(seg(p.xy,vec2(-1.13,.15),vec2(1.13,.15)),p.z-.24))-.022);
+  d=min(d,length(vec2(seg(p.xy,vec2(-1.13,.16),vec2(1.13,.16)),p.z+.6))-.022);
+  vec2 lg=vec2(abs(p.x)-1.0,p.z-.24); d=min(d,max(length(lg)-.024,p.y-.16));
+  return d;
+}
+// material: 1 brick 2 log 3 coal/ash 4 iron 5 hearth stone
+float map(vec3 p,bool fine,out float mat,out vec4 info){
+  float d=wallD(p); mat=1.; info=vec4(0);
+  if(d<.12){ vec2 s; vec2 q=wallUV(p,s); vec3 b=brick(q,s);
+    d-=.013*b.x+(fine?.013*(fbm(p*17.)-.5)+.012*(fbm(p*58.)-.5):0.)+.012*(h22(b.yz).x-.5)*b.x; }
+  float fl=p.y+.0;
+  if(p.z>.16){ vec2 g=vec2(p.x+.37,p.z-.36)/vec2(.92,.62); vec2 f=abs(fract(g)-.5)*vec2(.92,.62); float e=max(f.x-.46+.012,f.y-.31+.012);
+    fl+=.012*smoothstep(0.,.012,e)-(fine?.008*(fbm(p*7.)-.5):0.); }
+  if(fl<d){d=fl;mat=5.;}
+  vec2 id; float c=coalD(p,id); if(p.z<.62&&c<d+.0015){ d=c; mat=3.; info=vec4(id,0,0);}
+  float g=grateD(p); if(g<d){d=g;mat=4.;}
+  if(p.y<1.2) for(int i=0;i<NL;i++){ vec4 f; float l=logD(p,i,fine,f); if(l<d){d=l;mat=2.;cellv=gC;info=f; info.w=f.w+100.*float(i+1);} }
+  return d;
+}
+float mapS(vec3 p){ float m; vec4 i; return map(p,false,m,i); }
+float mapF(vec3 p){ float m; vec4 i; return map(p,true,m,i); }
+
+float shadow(vec3 p,vec3 l){
+  vec3 d=l-p; float L=length(d); d/=L; float t=.02;
+  for(int i=0;i<30;i++){ float h=mapS(p+d*t); if(h<.0025) return 0.; t+=max(h*.8,.014); if(t>L-.04) break; }
+  return 1.;
+}
+void main(){
+  vec4 rs=vec4(h22(gl_FragCoord.xy+uSeed*17.13),h22(gl_FragCoord.yx+uSeed*31.7+91.));
+  vec2 jit=vec2(h11(uSeed+1.),h11(uSeed+50.));
+  vec3 rd=rayDir(floor(gl_FragCoord.xy)+jit);
+  float t=2.9,m=1.; vec4 inf;
+  for(int i=0;i<130;i++){ float d=map(RO+rd*t,false,m,inf); if(d<.0012*t*.4||t>7.) break; t+=d*.72; }
+  vec3 p=RO+rd*t; map(p,true,m,inf); vec4 cv=cellv;
+  vec2 e=vec2(.0028,-.0028);
+  vec3 n=normalize(e.xyy*mapF(p+e.xyy)+e.yyx*mapF(p+e.yyx)+e.yxy*mapF(p+e.yxy)+e.xxx*mapF(p+e.xxx));
+
+  cellv=cv;
+  vec3 al=vec3(.2); float em=0.,ks=0.,gl=12.;
+  float g=fbm(p*9.), g2=fbm(p*31.);
+  if(m<1.5){
+    vec2 s; vec2 q=wallUV(p,s); vec3 b=brick(q,s); vec2 r=h22(b.yz+3.);
+    vec3 c=mix(vec3(.20,.095,.062),vec3(.31,.185,.125),r.x); c=mix(c,vec3(.17,.075,.055),step(.78,r.y)*.8);
+    c*=(.35+1.25*g2)*(.75+.5*ns(p*70.)); c=mix(c,vec3(.33,.27,.21),.5*smoothstep(.56,.72,g)); c=mix(vec3(.17,.15,.13)*(.4+1.1*g2),c,b.x);
+    // soot climbs the back wall in the shape of the fire
+    float inside=1.-smoothstep(.2,.36,p.z);
+    float so=inside*smoothstep(1.75,.25,length(vec2(p.x*.95,(p.y-1.25)*.62)))*(.65+.6*g);
+    so=max(so,(1.-inside)*smoothstep(.5,.0,abs(p.y-1.72))*smoothstep(1.3,.2,abs(p.x))*.55*(.4+g));
+    al=mix(c,vec3(.034,.028,.025),clamp(so*1.25+inside*.22*(1.-g),0.,.93)); ks=.03;
+  } else if(m<2.5){
+    float li=floor((inf.w+50.)/100.)-1.; float cap=inf.w-100.*(li+1.);
+    float heat=1.-smoothstep(.25,.98,length((p-vec3(0.,.42,-.12))*vec3(.92,.9,1.)));
+    float under=smoothstep(.35,-.75,n.y), charr=cellv.w, up=smoothstep(-.2,.7,n.y+.3*n.z);
+    // unburnt: warm split wood with fibre, grey-brown bark plates left on it, scorched towards the fire
+    vec3 wood=mix(vec3(.15,.080,.036),vec3(.40,.25,.125),smoothstep(.25,.75,cellv.z));
+    vec3 rind=mix(vec3(.10,.075,.055),vec3(.27,.21,.155),g2)*(.6+.8*cellv.z);
+    vec3 bark=mix(wood,rind,smoothstep(.42,.60,fbm(p*vec3(3.2,7.,7.)+li*5.)))*(.65+.6*g);
+    bark*=mix(1.,.38,smoothstep(.02,.55,charr));
+    // burnt: near-black blocks of slightly different tone, each with a pale ash and ochre rim
+    vec3 ch=mix(vec3(.013,.012,.012),vec3(.050,.043,.038),cellv.y)*(.55+1.1*g2);
+    ch+=vec3(.17,.125,.080)*cellv.x*smoothstep(.40,.66,g+.25*up)*(.35+.65*up);
+    al=mix(bark,ch,smoothstep(.25,.75,charr));
+    al*=1.-.86*inf.z;
+    float ash=smoothstep(.54,.74,g2*.55+g*.45+cellv.y*.12)*smoothstep(.45,.9,charr)*(1.-inf.z)*up;
+    al=mix(al,vec3(.33,.31,.29)*(.7+.6*g2),ash*.55);
+    if(cap>-.022){ float rg=inf.y; vec3 w=mix(vec3(.42,.26,.13),vec3(.27,.15,.075),.5+.5*sin(rg*46.+g*7.)); w*=.55+.7*g2; w=mix(w,ch,clamp(smoothstep(.55,1.02,rg)+heat*1.2,0.,1.)); al=w; }
+    // like real char: the faces glow softly, the cracks between them stay dark, and only low down by the coals
+    float low=smoothstep(.80,.22,p.y);
+    float hot=clamp(heat*.70-.66+under*.62+low*.46+(ns(p*3.4+li*9.)-.5)*1.7,0.,1.);
+    em=hot*(.62+.45*g)*(1.-.92*smoothstep(.05,.6,inf.z))*(.50+.75*cellv.y)*smoothstep(.15,.85,charr);
+    ks=.05; gl=18.;
+  } else if(m<3.5){
+    float hb=bedH(p.xz); float r=h22(inf.xy+2.).x; bool coal=inf.x!=0.;
+    float hot=smoothstep(.03,.12,hb);
+    al=mix(vec3(.20,.185,.17),vec3(.33,.31,.295),g2)*(.5+.6*g);
+    if(coal){ al=mix(vec3(.028),al,smoothstep(.45,.75,g2+n.y*.18)*.8); }
+    em=hot*(coal?.35+1.1*smoothstep(.25,.95,r):.55)*(.35+1.1*g)*mix(1.25,.5,smoothstep(.1,.9,n.y));
+    if(!coal) em*=smoothstep(.40,.65,g2);
+  } else if(m<4.5){ al=vec3(.045,.040,.038)*(.6+.8*g2); ks=.5; gl=26.; em=.10*smoothstep(.8,.0,abs(p.x))*smoothstep(.3,.0,abs(p.y-.2))*g; }
+  else { al=mix(vec3(.15,.125,.11),vec3(.25,.21,.18),g)*(.65+.65*g2); al=mix(al,vec3(.05),.65*smoothstep(.9,.2,p.z)*g*1.4); ks=.10; gl=22.; }
+
+  float ao=1.; for(int i=1;i<=4;i++){ float h=.045*float(i*i)*.6; ao-=(h-max(mapS(p+n*h),0.))*1.1/(h*4.+.12)*.42; } ao=clamp(ao,.04,1.);
+
+  vec3 L[4];
+  L[0]=vec3(-.62+(rs.x-.5)*.55,.62+rs.y*.55,-.12+(rs.z-.5)*.45);
+  L[1]=vec3((rs.y-.5)*.6,.85+rs.z*.65,-.14+(rs.w-.5)*.45);
+  L[2]=vec3(.62+(rs.z-.5)*.55,.62+rs.x*.55,-.12+(rs.y-.5)*.45);
+  L[3]=vec3((rs.w-.5)*1.5,.17+rs.x*.2,-.12+rs.y*.62);
+  vec4 li; float amb=max(.0,1.-length(p-vec3(0,.6,-.2))*.36);
+  for(int i=0;i<4;i++){ vec3 d=L[i]-p; float r2=dot(d,d); vec3 l=d/sqrt(r2);
+    float nl=max(dot(n,l),0.); vec3 hv=normalize(l-rd); float sp=ks*pow(max(dot(n,hv),0.),gl)*(gl+8.)/25.;
+    float w=(nl+sp/max(dot(al,vec3(.33)),.02)*nl)/(r2+.12);
+    if(nl>0.) w*=shadow(p+n*.012,L[i]); else w=0.;
+    li[i]=w+ao*amb*.085;                                        // one soft bounce off the bricks
+  }
+  o0=vec4(al,em); o1=min(li,vec4(30.)); o2=vec4(t,ao,0,1);
+}`;
+
+/* Fire: incompressible gas on a grid, driven by the heat it carries. */
+const DOM = `const vec2 DOM=vec2(3.2,2.0);\n`;
+const CURL = HEAD + DOM + `in vec2 uv; uniform sampler2D uV; uniform vec2 uPx; out vec4 o;
+void main(){ float a=texture(uV,uv+vec2(uPx.x,0)).y-texture(uV,uv-vec2(uPx.x,0)).y, b=texture(uV,uv+vec2(0,uPx.y)).x-texture(uV,uv-vec2(0,uPx.y)).x;
+ o=vec4((a-b)/(2.*DOM.x*uPx.x),0,0,1);} `;
+
+const FORCE = HEAD + DOM + NOISE + `in vec2 uv; uniform sampler2D uV,uD,uC; uniform vec2 uPx; uniform float uDt,uT,uSd,uPow; out vec4 o;
+void main(){
+  vec2 v=texture(uV,uv).xy; v=texture(uV,uv-v*uDt/DOM).xy;
+  float y=texture(uD,uv).x; vec2 p=uv*DOM;
+  v.y+=uDt*(6.5*y*sqrt(uPow)); v.y=mix(v.y,max(v.y,1.25),smoothstep(.8,.97,y));
+  float c=texture(uC,uv).x;
+  vec2 g=vec2(abs(texture(uC,uv+vec2(uPx.x,0)).x)-abs(texture(uC,uv-vec2(uPx.x,0)).x),abs(texture(uC,uv+vec2(0,uPx.y)).x)-abs(texture(uC,uv-vec2(0,uPx.y)).x));
+  g/=length(g)+1e-3; v+=uDt*vec2(g.y,-g.x)*clamp(c,-60.,60.)*.11;
+  // draught: broad slow sway plus small eddies in the hot gas
+  v.x+=uDt*(.9*(ns(vec3(p.x*.7,p.y*.9-uT*.9,uT*.45+uSd))-.5));
+  vec3 q=vec3(p*vec2(4.6,3.4)-vec2(0,uT*2.6),uT*1.3+uSd*3.); float e=.12;
+  vec2 cn=vec2(ns(q+vec3(0,e,0))-ns(q-vec3(0,e,0)),-(ns(q+vec3(e,0,0))-ns(q-vec3(e,0,0))))/e;
+  v+=uDt*cn*17.*smoothstep(.0,.3,y);
+  // cool air is drawn in from the sides, and the flue pulls the top together
+  v.x-=uDt*1.1*(p.x-1.6)*smoothstep(.4,1.6,p.y);
+  // steady column of hot air rising off the whole log pile: flames stretch upward in it instead of rolling into caps
+  float col=smoothstep(1.35,.55,abs(p.x-1.6)); float up=col*(1.35+1.25*smoothstep(.35,1.4,p.y))*sqrt(uPow);
+  v.y+=max(up-v.y,0.)*min(uDt*9.,1.)*col; v.x*=1.-uDt*3.2*col;
+  v*=1.-uDt*mix(1.6,.35,smoothstep(0.,.2,y));
+  float edge=smoothstep(0.,.05,uv.x)*smoothstep(1.,.95,uv.x); v.x*=edge; if(uv.y<uPx.y*2.) v.y=max(v.y,0.);
+  o=vec4(clamp(v,-9.,9.),0,1);
+}`;
+const DIV = HEAD + DOM + `in vec2 uv; uniform sampler2D uV,uD; uniform vec2 uPx; out vec4 o;
+void main(){ float d=(texture(uV,uv+vec2(uPx.x,0)).x-texture(uV,uv-vec2(uPx.x,0)).x+texture(uV,uv+vec2(0,uPx.y)).y-texture(uV,uv-vec2(0,uPx.y)).y)/(2.*DOM.x*uPx.x);
+ float y=texture(uD,uv).x; o=vec4(d-1.0*y*(.35+y),0,0,1);} `;
+const JAC = HEAD + DOM + `in vec2 uv; uniform sampler2D uP,uB; uniform vec2 uPx; out vec4 o;
+float P(vec2 q){ return (q.x<0.||q.x>1.||q.y>1.)?0.:texture(uP,q).x; }
+void main(){ float h=DOM.x*uPx.x; o=vec4((P(uv+vec2(uPx.x,0))+P(uv-vec2(uPx.x,0))+P(uv+vec2(0,uPx.y))+P(uv-vec2(0,uPx.y))-h*h*texture(uB,uv).x)*.25,0,0,1);} `;
+const GRAD = HEAD + DOM + `in vec2 uv; uniform sampler2D uP,uV; uniform vec2 uPx; out vec4 o;
+void main(){ vec2 g=vec2(texture(uP,uv+vec2(uPx.x,0)).x-texture(uP,uv-vec2(uPx.x,0)).x,texture(uP,uv+vec2(0,uPx.y)).x-texture(uP,uv-vec2(0,uPx.y)).x)/(2.*DOM.x*uPx.x);
+ o=vec4(texture(uV,uv).xy-g,0,1);} `;
+
+// x = how much of the flame's life is left (1 at the wood, 0 burnt out). Linear burn-down gives real tongue edges.
+const DYE = HEAD + DOM + NOISE + `in vec2 uv; uniform sampler2D uV,uD; uniform vec2 uPx; uniform float uDt,uT,uSd,uPow,uFront; out vec4 o;
+float cr(sampler2D s,vec2 u){ vec2 sz=1./uPx,q=u*sz,t=floor(q-.5)+.5,f=q-t;
+ vec2 w0=f*(-.5+f*(1.-.5*f)),w1=1.+f*f*(-2.5+1.5*f),w2=f*(.5+f*(2.-1.5*f)),w3=f*f*(-.5+.5*f),w=w1+w2;
+ vec2 a=(t-1.)*uPx,b=(t+w2/w)*uPx,c=(t+2.)*uPx;
+ float r=texture(s,vec2(b.x,a.y)).x*w.x*w0.y+texture(s,vec2(a.x,b.y)).x*w0.x*w.y+texture(s,b).x*w.x*w.y+texture(s,vec2(c.x,b.y)).x*w3.x*w.y+texture(s,vec2(b.x,c.y)).x*w.x*w3.y;
+ float k=w.x*w0.y+w0.x*w.y+w.x*w.y+w3.x*w.y+w.x*w3.y; return r/k; }
+void main(){
+  vec2 p=uv*DOM; vec2 v=texture(uV,uv).xy; vec2 m=texture(uV,uv-.5*uDt*v/DOM).xy;
+  float y=clamp(cr(uD,uv-uDt*m/DOM),0.,1.);
+  vec2 k3=uPx*3.; y=mix(y,.25*(texture(uD,uv-uDt*m/DOM+vec2(k3.x,0)).x+texture(uD,uv-uDt*m/DOM-vec2(k3.x,0)).x+texture(uD,uv-uDt*m/DOM+vec2(0,k3.y)).x+texture(uD,uv-uDt*m/DOM-vec2(0,k3.y)).x),.07);
+  float comb=ns(vec3(p.x*13.+uSd,p.y*2.6-uT*3.4,uT*.8));                    // uneven burning combs the tips into fine points
+  y-=uDt*(.50+.45*ns(vec3(p*3.,uT*.7+uSd))+3.2*comb*comb*comb)/mix(.72,1.35,clamp(uPow*.62,0.,1.));
+  float x=p.x-1.6, s=0.;
+  y=max(y-uDt*5.*smoothstep(.95,1.3,abs(x)),0.);      // starved of fuel beyond the ends of the logs
+  // a handful of burning spots along the logs, each flaring and dying on its own
+  for(int i=0;i<6;i++){
+    float k=float(i), id=k*7.31+uSd;
+    float cx=(k-2.5)*(uFront<.5?.33:.27)+.26*(ns(vec3(id,uT*.16,2.))-.5);
+    float wd=(uFront<.5?.080:.038)+.075*ns(vec3(id,uT*.30,5.));
+    float live=ns(vec3(id,uT*.42,9.))*.72+ns(vec3(id,uT*2.7,4.))*.28;
+    float a=smoothstep(.50-.26*min(uPow,1.6),.72-.24*min(uPow,1.6),live)*(1.-.28*abs(k-2.5)/2.5);
+    float hh=uFront<.5?.50+.08*sin(cx*3.1+1.):.20+.04*sin(cx*5.);
+    vec2 q=vec2((x-cx)/wd,(p.y-hh)/(uFront<.5?.065:.04));
+    s=max(s,a*(uFront<.5?1.:.74)*exp(-dot(q,q)));
+  }
+  y=max(y,s*min(1.,.55+.45*uPow));
+  y*=smoothstep(1.,.93,uv.y)*smoothstep(0.,.03,uv.x)*smoothstep(1.,.97,uv.x);
+  o=vec4(y,smoothstep(.05,.5,y),0,1);
+}`;
+
+/* Compositor: relight the baked hearth with the flames as they are right now. */
+const LITVS = HEAD + `out vec2 uv; flat out vec4 vL; uniform sampler2D uA,uB; uniform float uT;
+float S(sampler2D s,float x,float y){ return textureLod(s,vec2(x,y),6.).y; }
+void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=vec4(p*2.-1.,0,1);
+  float l=0.,c=0.,r=0.,b=0.;
+  for(int i=0;i<4;i++){ float y=.26+.13*float(i);
+    l+=S(uA,.27,y)+S(uA,.36,y); c+=S(uA,.45,y)+S(uA,.55,y); r+=S(uA,.64,y)+S(uA,.73,y); }
+  for(int i=0;i<6;i++) b+=S(uB,.26+.096*float(i),.16);
+  vec3 k=vec3(l,c,r); float a=(l+c+r)/3.; vL=vec4(.24+mix(k,vec3(a),.35)*1.0,.42+b*.45);
+}`;
+const COMP = HEAD + DOM + NOISE + CAM + `in vec2 uv; flat in vec4 vL; out vec4 o;
+uniform sampler2D uG0,uG1,uG2,uA,uB,uC; uniform float uT,uPow;
+vec3 flameC(float y){ vec3 c=mix(vec3(1.,.075,.002),vec3(1.,.175,.010),smoothstep(.05,.45,y)); c=mix(c,vec3(1.,.36,.060),smoothstep(.25,.55,y)); return mix(c,vec3(1.,.66,.30),smoothstep(.45,.85,y)); }
+vec4 layer(sampler2D s,vec3 rd,float z,float dep,float flip,vec2 off,float seed){
+  float t=(z-RO.z)/rd.z; vec3 p=RO+rd*t; vec2 q=vec2(p.x*flip+1.6,p.y)+off;
+  vec2 w=vec2(ns(vec3(p.x*11.,p.y*6.5-uT*4.6,seed+uT*.8)),ns(vec3(p.x*10.+9.,p.y*6.-uT*4.4,seed+uT*.7)))-.5;
+  vec2 u=(q+w*vec2(.015,.030))/DOM; if(u.y<0.||u.y>1.||u.x<0.||u.x>1.) return vec4(0);
+  float y=texture(s,u).x; vec2 g=vec2(texture(s,u+vec2(.006,0)).x-texture(s,u-vec2(.006,0)).x,texture(s,u+vec2(0,.01)).x-texture(s,u-vec2(0,.01)).x);
+  float vis=smoothstep(-.02,.09,dep-t);
+  float f1=ns(vec3(q.x*9.+w.x*2.5,q.y*2.2-uT*4.6+w.y,seed+uT*.9)), f2=ns(vec3(q.x*24.+w.x*4.,q.y*4.-uT*7.,seed+uT*1.4));
+  float str=.68+.50*smoothstep(.15,.85,f1*.68+f2*.32)+min(length(g)*.6,.22);   // folds and edges of the sheet are denser       // fine vertical striations
+  float e=smoothstep(.015,.55,y); e*=(e*.75+.25)*(.45+1.5*y*y); e*=mix(1.,.72,smoothstep(.6,1.,y))*str;
+  float bs=(z>0.?exp(-pow((q.y-.24)/.10,2.))*.8:smoothstep(.42,.55,q.y)*smoothstep(.90,.64,q.y))*smoothstep(.02,.22,y)*smoothstep(.95,.40,y)*smoothstep(.08,.32,textureLod(s,u,3.).y);   // only around a live flame
+  return vec4(flameC(y*(.92+.12*str))*e*(1.-.55*bs)+vec3(.20,.12,.56)*bs*.07,e)*vis;
+}
+void main(){
+  vec2 px=gl_FragCoord.xy; vec3 rd=rayDir(px);
+  // heat shimmer on whatever is behind the fire
+  float t0=(-.1-RO.z)/rd.z; vec3 hp=RO+rd*t0; float ht=textureLod(uA,vec2(hp.x+1.6,hp.y-.12)/DOM,4.).y;
+  vec2 hz=(vec2(ns(vec3(hp.xy*vec2(13.,8.)-vec2(0,uT*5.),uT)),ns(vec3(hp.xy*vec2(12.,8.)-vec2(4.,uT*5.),uT+9.)))-.5)*min(ht*2.,1.)*.0032*smoothstep(.75,1.2,hp.y);
+  vec4 g0=texture(uG0,uv+hz),g1=texture(uG1,uv+hz); vec2 g2=texture(uG2,uv).xy;
+  float dep=g2.x; vec3 p=RO+rd*dep;
+  vec3 warm=vec3(1.,.40,.125);
+  vec3 col=g0.rgb*((g1.x*vL.x+g1.y*vL.y+g1.z*vL.z)*warm*.76+g1.w*vL.w*vec3(1.,.30,.065)*.62);
+  col+=g0.rgb*vec3(.0045,.006,.010)*g2.y*(1.+2.*smoothstep(.2,.4,p.z));                  // a dark room, not a black one
+  // embers breathe with the draught
+  float br=ns(vec3(p*5.)+vec3(0,uT*.22,uT*.33))*.75+ns(vec3(p*17.)+vec3(uT*.5,0,uT*.9))*.45;
+  float pulse=.80+.45*smoothstep(.25,.75,ns(vec3(p*2.2)+vec3(uT*.12,-uT*.38,uT*.27)));
+  float em=max(g0.a*(.50+1.05*br)*pulse-.10,0.);
+  float gw=em*em*2.1; gw=gw/(1.+.55*gw);                       // glows deep orange, never burns out to white
+  col+=mix(vec3(1.,.050,.003),vec3(1.,.135,.012),smoothstep(.35,1.25,em))*gw*.68;
+  vec4 a=layer(uC,rd,-.60,dep,-1.,vec2(.05,.0),3.)*.6, b=layer(uA,rd,-.24,dep,1.,vec2(0),1.), c=layer(uB,rd,.17,dep,1.,vec2(0),6.)*.62;
+  float op=clamp(a.a+b.a+c.a,0.,1.);
+  col=col*(1.-.45*op)+(a.rgb+b.rgb+c.rgb)*3.6;
+  o=vec4(min(col,vec3(40.)),1);
+}`;
+
+const SPARKVS = HEAD + CAM + `layout(location=0) in vec4 aP; layout(location=1) in vec4 aV; out vec2 q; flat out vec3 vC; flat out float vD;
+void main(){ vec2 c=vec2(gl_VertexID&1,(gl_VertexID>>1)&1)*2.-1.; q=c;
+  vec3 d=aP.xyz-RO; float z=dot(d,FW); vec2 s=vec2(d.x,dot(d,UP))/z/tanF(); vD=length(d);
+  vec2 vs=vec2(aV.x,dot(aV.xyz,UP))/z/tanF()*.012; float l=length(vs)+1e-6; vec2 t=vs/l, n=vec2(-t.y,t.x); float w=.0021*aV.w;
+  s+=t*c.x*(l+w)+n*c.y*w; s.x*=uRes.y/uRes.x; gl_Position=aP.w<=0.?vec4(2,2,2,1):vec4(s,0,1);
+  float k=aP.w; vC=mix(vec3(1.,.13,.01),vec3(1.,.36,.07),k)*k*5.5; }`;
+const SPARKFS = HEAD + `in vec2 q; flat in vec3 vC; flat in float vD; uniform sampler2D uG2; uniform vec2 uRes; out vec4 o;
+void main(){ if(texture(uG2,gl_FragCoord.xy/uRes).x<vD-.03) discard; float a=max(0.,1.-dot(q,q)); o=vec4(vC*a*a,1);} `;
+
+const DOWN = HEAD + `in vec2 uv; uniform sampler2D uS; uniform vec2 uPx; out vec4 o;
+void main(){ vec3 c=texture(uS,uv).rgb*4.; for(int i=0;i<4;i++) c+=texture(uS,uv+uPx*(vec2(i&1,i>>1)*2.-1.)).rgb; o=vec4(c/8.,1);} `;
+const UPS = HEAD + `in vec2 uv; uniform sampler2D uS; uniform vec2 uPx; uniform float uK; out vec4 o;
+void main(){ vec3 c=vec3(0); for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++) c+=texture(uS,uv+uPx*vec2(x,y)).rgb*float((2-abs(x))*(2-abs(y))); o=vec4(c/16.*uK,1);} `;
+const FINAL = HEAD + NOISE + `in vec2 uv; uniform sampler2D uS,uBl; uniform float uT,uFade; uniform vec2 uRes; out vec4 o;
+vec3 aces(vec3 x){ return clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14),0.,1.); }
+void main(){
+  vec2 u=(uv-.5)*.994+.5+.002*vec2(sin(uT*.011),cos(uT*.008));     // imperceptible drift, kind to OLED panels
+  vec3 c=texture(uS,u).rgb+texture(uBl,u).rgb*.050;
+  vec2 v=(uv-.5)*vec2(1.,.85); c*=1.-.95*dot(v,v);
+  c=aces(c*1.12*uFade); c=pow(c,vec3(1./2.2));
+  float n=h13(vec3(gl_FragCoord.xy,fract(uT)*391.))+h13(vec3(gl_FragCoord.yx,fract(uT)*173.+9.))-1.;
+  o=vec4(c+n*(1.3/255.+.010*(1.-c)*c),1); }`;
+
+/* -------------------------------------------------------------- plumbing */
+
+const start = () => {
+  if (!gl) return fail('This browser can’t draw the fire because it lacks WebGL 2. Try a current version of Chrome, Edge, Safari or Firefox.');
+  if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float'))
+    return fail('This device’s graphics chip can’t run the fire. Try a computer or a newer streaming stick.');
+
+  const compile = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const prog = (vs, fs) => {
+    const p = gl.createProgram(), a = compile(gl.VERTEX_SHADER, vs), b = compile(gl.FRAGMENT_SHADER, fs);
+    gl.attachShader(p, a); gl.attachShader(p, b); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+      throw new Error(gl.getShaderInfoLog(a) || gl.getShaderInfoLog(b) || gl.getProgramInfoLog(p));
+    const u = {}; for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS) - 1; i >= 0; i--) { const n = gl.getActiveUniform(p, i); u[n.name] = [gl.getUniformLocation(p, n.name), n.type]; }
+    return {p, u};
+  };
+  const P = {bake: prog(VS, BAKE), curl: prog(VS, CURL), force: prog(VS, FORCE), div: prog(VS, DIV), jac: prog(VS, JAC), grad: prog(VS, GRAD),
+    dye: prog(VS, DYE), comp: prog(LITVS, COMP), spark: prog(SPARKVS, SPARKFS), down: prog(VS, DOWN), up: prog(VS, UPS), final: prog(VS, FINAL)};
+
+  const tex = (w, h, {mip = false, near = false} = {}) => {
+    const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texStorage2D(gl.TEXTURE_2D, mip ? 7 : 1, gl.RGBA16F, w, h);
+    const f = near ? gl.NEAREST : gl.LINEAR;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : f);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, f);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  };
+  const target = (w, h, n = 1, opt) => {
+    const t = Array.from({length: n}, () => tex(w, h, opt)), f = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    t.forEach((x, i) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, x, 0));
+    gl.drawBuffers(t.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+    gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+    return {f, t, w, h, free() { gl.deleteFramebuffer(f); t.forEach(x => gl.deleteTexture(x)); }};
+  };
+  const pair = (w, h, opt) => { let a = target(w, h, 1, opt), b = target(w, h, 1, opt); return {get r() { return a; }, get w() { return b; }, swap() { [a, b] = [b, a]; }}; };
+
+  const quadVAO = gl.createVertexArray();
+  const use = (pr, dst, un) => {
+    gl.useProgram(pr.p); gl.bindFramebuffer(gl.FRAMEBUFFER, dst ? dst.f : null);
+    gl.viewport(0, 0, dst ? dst.w : canvas.width, dst ? dst.h : canvas.height);
+    let unit = 0;
+    for (const k in un) {
+      if (!pr.u[k]) continue; const [loc, type] = pr.u[k], v = un[k];
+      if (type === gl.SAMPLER_2D) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, v); gl.uniform1i(loc, unit++); }
+      else if (type === gl.FLOAT_VEC2) gl.uniform2f(loc, v[0], v[1]);
+      else gl.uniform1f(loc, v);
+    }
+  };
+  const pass = (pr, dst, un) => { use(pr, dst, un); gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLES, 0, 3); };
+
+  /* -------------------------------------------------------------- state */
+  const PASSES = 56, HEIGHTS = [1080, 900, 800, 600, 480];
+  let level = 0, W = 0, H = 0, G, hdr, bloom = [], baked = 0;
+  let power = 1, volume = .7, muted = false;
+  try { const s = JSON.parse(localStorage.getItem('fireplace') || '{}'); if (s.power >= .4 && s.power <= 1.6) power = s.power; if (s.volume >= 0 && s.volume <= 1) volume = s.volume; } catch {}
+  const save = () => { try { localStorage.setItem('fireplace', JSON.stringify({power, volume})); } catch {} };
+
+  const resize = () => {
+    const dpr = window.devicePixelRatio || 1, cw = Math.max(1, innerWidth * dpr), ch = Math.max(1, innerHeight * dpr);
+    const k = Math.min(1, HEIGHTS[level] / ch, HEIGHTS[level] * 2 / cw), w = Math.max(16, Math.round(cw * k)), h = Math.max(16, Math.round(ch * k));
+    if (w === W && h === H) return;
+    W = canvas.width = w; H = canvas.height = h;
+    [G, hdr, ...bloom].forEach(t => t && t.free());
+    G = target(w, h, 3); hdr = target(w, h); bloom = [];
+    for (let i = 1; i <= 6; i++) bloom.push(target(Math.max(2, w >> i), Math.max(2, h >> i)));
+    baked = 0;
+  };
+  let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(resize, 150); });
+
+  const bake = () => {
+    if (baked >= PASSES) return;
+    gl.enable(gl.BLEND); gl.blendColor(0, 0, 0, 1 / (baked + 1)); gl.blendFunc(gl.CONSTANT_ALPHA, gl.ONE_MINUS_CONSTANT_ALPHA);
+    pass(P.bake, G, {uRes: [W, H], uSeed: baked + 1}); gl.disable(gl.BLEND); baked++;
+  };
+
+  /* --------------------------------------------------------------- fire */
+  const VW = 256, VH = 160, DW = 768, DH = 480;
+  const makeSim = (seed, front) => ({seed, front, v: pair(VW, VH), p: pair(VW, VH), c: target(VW, VH), b: target(VW, VH), d: pair(DW, DH, {mip: true})});
+  const sims = [makeSim(11.3, 0), makeSim(47.9, 1), makeSim(83.1, 0)];
+  const vp = [1 / VW, 1 / VH], dp = [1 / DW, 1 / DH];
+  const step = (s, dt, T, pw) => {
+    const base = {uPx: vp, uDt: dt, uT: T, uSd: s.seed, uPow: pw, uFront: s.front};
+    pass(P.curl, s.c, {...base, uV: s.v.r.t[0]});
+    pass(P.force, s.v.w, {...base, uV: s.v.r.t[0], uD: s.d.r.t[0], uC: s.c.t[0]}); s.v.swap();
+    pass(P.div, s.b, {...base, uV: s.v.r.t[0], uD: s.d.r.t[0]});
+    for (let i = 0; i < 22; i++) { pass(P.jac, s.p.w, {...base, uP: s.p.r.t[0], uB: s.b.t[0]}); s.p.swap(); }
+    pass(P.grad, s.v.w, {...base, uP: s.p.r.t[0], uV: s.v.r.t[0]}); s.v.swap();
+    pass(P.dye, s.d.w, {...base, uPx: dp, uV: s.v.r.t[0], uD: s.d.r.t[0]}); s.d.swap();
+  };
+
+  /* ------------------------------------------------------------- sparks */
+  const NS = 140, sp = Array.from({length: NS}, () => ({life: 0})), spData = new Float32Array(NS * 8);
+  const spBuf = gl.createBuffer(), spVAO = gl.createVertexArray();
+  gl.bindVertexArray(spVAO); gl.bindBuffer(gl.ARRAY_BUFFER, spBuf); gl.bufferData(gl.ARRAY_BUFFER, spData.byteLength, gl.DYNAMIC_DRAW);
+  for (let i = 0; i < 2; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, i * 16); gl.vertexAttribDivisor(i, 1); }
+  gl.bindVertexArray(null);
+  const rnd = (a = 1, b = 0) => b + Math.random() * (a - b);
+  const burst = (n, x = rnd(.6, -.6), kick = 1) => {
+    for (const s of sp) { if (n <= 0) break; if (s.life > 0) continue; n--;
+      const a = rnd(6.283);
+      Object.assign(s, {x: x + rnd(.06, -.06), y: rnd(.62, .3), z: rnd(.22, -.2), vx: Math.cos(a) * rnd(.9) * kick, vy: rnd(2.4, .7) * kick, vz: Math.sin(a) * .5 * kick,
+        life: 1, rate: 1 / rnd(1.9, .5), size: rnd(1.25, .6), ph: rnd(100)}); }
+  };
+  const sparks = (dt, T) => {
+    sp.forEach((s, i) => {
+      if (s.life > 0) {
+        s.life -= dt * s.rate; const dr = Math.exp(-dt * 2.2);
+        s.vx = s.vx * dr + dt * 5 * Math.sin(T * 6 + s.ph + s.y * 7); s.vz = s.vz * dr + dt * 1.6 * Math.cos(T * 5 + s.ph * 2);
+        s.vy = s.vy * dr + dt * (5.2 - 1.2 * s.size); s.x += s.vx * dt; s.y += s.vy * dt; s.z += s.vz * dt; s.x -= s.x * dt * .35;
+      }
+      const tw = s.life > 0 ? Math.max(.02, Math.min(1, s.life * 1.5) * (.7 + .3 * Math.sin(T * 40 + s.ph))) : 0;
+      spData.set([s.x || 0, s.y || 0, s.z || 0, tw, s.vx || 0, s.vy || 0, s.vz || 0, s.size || 0], i * 8);
+    });
+  };
+
+  /* -------------------------------------------------------------- sound
+     Only discrete crackles and pops in a small, soft room: no continuous roar or hiss. */
+  let ac, master, pops, noiseBuf;
+  const setVol = () => { if (ac) master.gain.setTargetAtTime(muted ? 0 : volume * volume * 1.5, ac.currentTime, .08); };
+  const audio = () => {
+    if (ac) { if (ac.state !== 'running') ac.resume().catch(() => {}); return; }
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    ac = new AC(); const sr = ac.sampleRate; ac.resume().catch(() => {});
+    master = ac.createGain(); master.gain.value = 0;
+    const cut = ac.createBiquadFilter(); cut.type = 'highpass'; cut.frequency.value = 220; master.connect(cut); cut.connect(ac.destination);   // keeps TV subwoofers quiet
+    noiseBuf = ac.createBuffer(1, sr, sr); { const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
+    const ir = ac.createBuffer(2, sr * .22, sr); for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / sr * 28); }
+    const rev = ac.createConvolver(), wet = ac.createGain(); rev.buffer = ir; wet.gain.value = .16;
+    pops = ac.createGain(); pops.connect(master); pops.connect(rev).connect(wet).connect(master);
+    setVol();
+  };
+  const out = x => { if (!ac.createStereoPanner) return pops; const p = ac.createStereoPanner(); p.pan.value = Math.max(-1, Math.min(1, x)); p.connect(pops); return p; };
+  // a dry snap: a few milliseconds of filtered noise
+  const snap = (at, g, f, dur, q, to) => {
+    const s = ac.createBufferSource(), fl = ac.createBiquadFilter(), ga = ac.createGain();
+    s.buffer = noiseBuf; fl.type = 'bandpass'; fl.frequency.value = f; fl.Q.value = q;
+    ga.gain.setValueAtTime(g, at); ga.gain.exponentialRampToValueAtTime(.0002, at + dur);
+    s.connect(fl).connect(ga).connect(to); s.start(at, rnd(.8), dur + .01);
+  };
+  const tick = (loud, x) => {
+    if (!ac || ac.state !== 'running') return;
+    snap(ac.currentTime + rnd(.02, .003), loud, rnd(6000, 1800), rnd(.012, .003), rnd(2.2, .8), out(x));
+  };
+  // a pop: a snap, the woody knock of the log, then a few splinters
+  const pop = (loud, x) => {
+    if (!ac || ac.state !== 'running') return;
+    const t = ac.currentTime + .005, to = out(x), f = rnd(1150, 520);
+    snap(t, loud * 1.1, rnd(3800, 1600), rnd(.016, .008), .8, to);
+    const o = ac.createOscillator(), g = ac.createGain(); o.frequency.setValueAtTime(f * 1.5, t); o.frequency.exponentialRampToValueAtTime(f, t + .012);
+    g.gain.setValueAtTime(loud * .34, t); g.gain.exponentialRampToValueAtTime(.0002, t + rnd(.045, .022)); o.connect(g).connect(to); o.start(t); o.stop(t + .06);
+    for (let i = Math.round(rnd(5, 1)), a = t; i > 0; i--) { a += rnd(.09, .012); snap(a, loud * rnd(.4, .08), rnd(6200, 2400), rnd(.008, .003), 1.5, to); }
+  };
+  let nextCrack = 1, nextPop = 3, nextPat = 0, flurry = 0, spot = 0;
+  const crackle = T => {
+    if (T > nextPat) {                                    // steady light patter: never more than a fraction of a second apart
+      tick(.055 + .13 * Math.random(), rnd(.6, -.6)); nextPat = T + rnd(.24, .07) / Math.sqrt(power);
+    }
+    if (T > nextCrack) {
+      tick(.09 + .36 * Math.pow(Math.random(), 1.9), spot + rnd(.12, -.12));
+      if (flurry-- > 0) nextCrack = T + .02 + .11 * Math.random();                      // little run of crackles from one spot
+      else { flurry = Math.round(rnd(9, 3)); spot = rnd(.55, -.55); nextCrack = T + rnd(.5, .2) / Math.sqrt(power); }
+      if (Math.random() < .03) burst(1);
+    }
+    if (T > nextPop) { const x = rnd(.6, -.6); pop(rnd(.75, .35), x); burst(Math.round(rnd(14, 3)), x, rnd(1.4, .9)); nextPop = T + rnd(6.4, 2) / power; }
+  };
+
+  /* --------------------------------------------------------------- loop */
+  let last = 0, acc = 0, T = 20, born = 0, times = [], before = 0, settled = false;
+  const tune = ms => {                      // drop resolution only if that really makes it smoother (a 30 Hz TV stays sharp)
+    if (settled || baked < PASSES || ms > 200) return;
+    times.push(ms); if (times.length < 100) return;
+    const m = times.sort((a, b) => a - b)[60]; times = [];
+    if (before && m > before * .87) { level--; settled = true; resize(); return; }
+    if (m > 23 && level < HEIGHTS.length - 1) {
+      const old = H; level++; while (level < HEIGHTS.length - 1 && HEIGHTS[level] >= old) level++;
+      before = m; resize();
+    } else settled = true;
+  };
+  const DT = 1 / 60;
+  const advance = () => { T += DT; const pw = power * (.93 + .13 * Math.sin(T * .21) + .09 * Math.sin(T * .53 + 1)); for (const s of sims) step(s, DT, T, pw); sparks(DT, T); crackle(T); };
+  const draw = () => {
+    for (const s of sims) { gl.bindTexture(gl.TEXTURE_2D, s.d.r.t[0]); gl.generateMipmap(gl.TEXTURE_2D); }
+    const A = sims[0].d.r.t[0], B = sims[1].d.r.t[0];
+    pass(P.comp, hdr, {uRes: [W, H], uG0: G.t[0], uG1: G.t[1], uG2: G.t[2], uA: A, uB: B, uC: sims[2].d.r.t[0], uT: T, uPow: power});
+    use(P.spark, hdr, {uRes: [W, H], uG2: G.t[2]});
+    gl.bindVertexArray(spVAO); gl.bindBuffer(gl.ARRAY_BUFFER, spBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, spData);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, NS); gl.disable(gl.BLEND);
+    let src = hdr; for (const b of bloom) { pass(P.down, b, {uS: src.t[0], uPx: [1 / src.w, 1 / src.h]}); src = b; }
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+    for (let i = bloom.length - 1; i > 0; i--) pass(P.up, bloom[i - 1], {uS: bloom[i].t[0], uPx: [1 / bloom[i].w, 1 / bloom[i].h], uK: 1});
+    gl.disable(gl.BLEND);
+    const f = Math.min(1, born / 2.8); pass(P.final, null, {uS: hdr.t[0], uBl: bloom[0].t[0], uRes: [W, H], uT: T, uFade: f * f * (3 - 2 * f)});
+  };
+  const frame = now => {
+    requestAnimationFrame(frame);
+    const ms = now - last; last = now; const dt = Math.min(.05, ms / 1000); born += dt; tune(ms);
+    bake(); acc += dt; let n = 0; while (acc >= DT * .98 && n++ < 3) { acc -= DT; advance(); } if (acc > DT) acc = 0; acc = Math.max(acc, 0);
+    draw();
+  };
+  canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); setTimeout(() => location.reload(), 1500); });
+
+  /* ----------------------------------------------------------- controls */
+  let lvT, idT, lock;
+  const say = s => { const l = $('level'); l.textContent = s; l.style.opacity = 1; clearTimeout(lvT); lvT = setTimeout(() => l.style.opacity = 0, 1600); };
+  const awake = async () => { try { if (!lock && navigator.wakeLock) { lock = await navigator.wakeLock.request('screen'); lock.addEventListener('release', () => lock = null); } } catch {} };
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) awake(); });
+  const isFull = () => document.fullscreenElement || document.webkitFullscreenElement;
+  const full = () => {
+    const d = document.documentElement, rq = d.requestFullscreen || d.webkitRequestFullscreen;
+    if (isFull()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    else if (rq) try { const r = rq.call(d, {navigationUI: 'hide'}); if (r && r.catch) r.catch(() => {}); } catch {}
+  };
+  let begun = false;
+  const begin = toggle => { audio(); awake(); $('hint').className = 'gone'; if (toggle || !begun) full(); begun = true; };
+  const idle = () => { document.body.classList.remove('idle'); clearTimeout(idT); idT = setTimeout(() => document.body.classList.add('idle'), 2500); };
+  addEventListener('pointermove', idle); idle();
+  addEventListener('click', () => begin(true));
+  addEventListener('keydown', e => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const k = e.key;
+    if (k === 'Enter' || k === ' ' || k === 'f' || k === 'F') { if (e.repeat) return; begin(true); }
+    else if (k === 'ArrowUp' || k === 'ArrowDown') { audio(); power = Math.max(.4, Math.min(1.6, +(power + (k === 'ArrowUp' ? .1 : -.1)).toFixed(2))); say(`Flames ${Math.round((power - .4) / 1.2 * 100)}%`); save(); }
+    else if (k === 'ArrowRight' || k === 'ArrowLeft') { audio(); muted = false; volume = Math.max(0, Math.min(1, +(volume + (k === 'ArrowRight' ? .1 : -.1)).toFixed(2))); setVol(); say(`Volume ${Math.round(volume * 100)}%`); save(); }
+    else if (k === 'm' || k === 'M') { audio(); muted = !muted; setVol(); say(muted ? 'Sound off' : 'Sound on'); }
+    else return;
+    e.preventDefault();
+  });
+  setTimeout(() => $('hint').className = 'gone', 12000);
+
+  resize(); awake();
+  for (let i = 0; i < 90; i++) advance();       // already burning when the picture fades in
+  requestAnimationFrame(t => { last = t; frame(t); });
+  window.fire = {info: () => ({W, H, level, baked, settled, power, volume, audio: ac && ac.state, err: gl.getError()}), burst, sound: () => ({ac, master})};
+};
+try { start(); } catch (e) { console.error(e); fail('The fire couldn’t start on this device. ' + String(e.message).slice(0, 200)); }
+}
+</script>
+</body>
+</html>
