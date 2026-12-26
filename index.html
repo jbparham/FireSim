@@ -493,7 +493,8 @@ void main(){
     vec2 q=vec2((x-cx)/wd,(p.y-hh)/(uFront<.5?.065:.04));
     s=max(s,a*(uFront<.5?1.:.74)*exp(-dot(q,q)));
   }
-  y=max(y,s*min(1.,.55+.45*uPow));
+  // At the lowest settings new flame starts out nearly spent, so only small licks appear.
+  y=max(y,s*(min(1.,.55+.45*uPow)-.33*smoothstep(.42,.10,uPow)));
   // Fade out at the edges of the grid.
   y*=smoothstep(1.,.93,uv.y)*smoothstep(0.,.03,uv.x)*smoothstep(1.,.97,uv.x);
   o=vec4(y,smoothstep(.05,.5,y),0,1);
@@ -501,10 +502,17 @@ void main(){
 
 /* THE COMPOSITOR: puts the picture together, using the saved hearth and the fire as it is right now. */
 
+// Air moving through the coal bed. Coals brighten where air reaches them and dull where it doesn't,
+// so this is a broad patch of noise that drifts slowly through the heap: 0 is starved, 1 is well fed.
+// Raise the uT numbers to make the coals breathe faster.
+const AIR = `
+float coalAir(vec3 p,float t){ return smoothstep(.24,.74,ns(vec3(p.x*2.3-t*.17,p.z*2.6+t*.08,t*.30))); }
+`;
+
 // This vertex shader first measures the fire. It reads heavily shrunken copies of the flame textures,
 // where one pixel is the average of a whole area. vL = brightness of the left, centre and right of the fire,
 // and of the ember bed. This is what makes the room flicker in step with the flames.
-const LITVS = HEAD + `out vec2 uv; flat out vec4 vL; uniform sampler2D uA,uB; uniform float uT;
+const LITVS = HEAD + NOISE + AIR + `out vec2 uv; flat out vec4 vL; uniform sampler2D uA,uB; uniform float uT;
 float S(sampler2D s,float x,float y){ return textureLod(s,vec2(x,y),6.).y; }
 void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=vec4(p*2.-1.,0,1);
   float l=0.,c=0.,r=0.,b=0.;
@@ -512,9 +520,12 @@ void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=ve
     l+=S(uA,.27,y)+S(uA,.36,y); c+=S(uA,.45,y)+S(uA,.55,y); r+=S(uA,.64,y)+S(uA,.73,y); }
   for(int i=0;i<6;i++) b+=S(uB,.26+.096*float(i),.16);
   // Mix in some of the overall average so that one side never goes completely dark.
-  vec3 k=vec3(l,c,r); float a=(l+c+r)/3.; vL=vec4(.24+mix(k,vec3(a),.35)*1.0,.42+b*.45);
+  vec3 k=vec3(l,c,r); float a=(l+c+r)/3.;
+  // The light cast by the coals swells and sinks along with their glow.
+  float air=(coalAir(vec3(-.55,0.,.1),uT)+coalAir(vec3(0.,0.,.1),uT)+coalAir(vec3(.55,0.,.1),uT))/3.;
+  vL=vec4(.24+mix(k,vec3(a),.35)*1.0,.24+.42*air+b*.45);
 }`;
-const COMP = HEAD + DOM + NOISE + CAM + `in vec2 uv; flat in vec4 vL; out vec4 o;
+const COMP = HEAD + DOM + NOISE + AIR + CAM + `in vec2 uv; flat in vec4 vL; out vec4 o;
 uniform sampler2D uG0,uG1,uG2,uA,uB,uC; uniform float uT,uPow;
 // Flame colour by life left: deep red as it dies, through orange, to pale yellow-white when fresh.
 vec3 flameC(float y){ vec3 c=mix(vec3(1.,.075,.002),vec3(1.,.175,.010),smoothstep(.05,.45,y)); c=mix(c,vec3(1.,.36,.060),smoothstep(.25,.55,y)); return mix(c,vec3(1.,.66,.30),smoothstep(.45,.85,y)); }
@@ -538,6 +549,7 @@ vec4 layer(sampler2D s,vec3 rd,float z,float dep,float flip,vec2 off,float seed)
   // bs: the violet at the base, where the gas is just starting to burn. Shows only low down and beside a live flame.
   // Change the .07 below for more or less violet.
   float bs=(z>0.?exp(-pow((q.y-.24)/.10,2.))*.8:smoothstep(.42,.55,q.y)*smoothstep(.90,.64,q.y))*smoothstep(.02,.22,y)*smoothstep(.95,.40,y)*smoothstep(.08,.32,textureLod(s,u,3.).y);
+  bs*=mix(.12,1.,smoothstep(.10,.55,uPow));      // the tiny licks at the lowest settings are too weak to show much violet
   return vec4(flameC(y*(.92+.12*str))*e*(1.-.55*bs)+vec3(.20,.12,.56)*bs*.07,e)*vis;
 }
 void main(){
@@ -557,9 +569,19 @@ void main(){
   float br=ns(vec3(p*5.)+vec3(0,uT*.22,uT*.33))*.75+ns(vec3(p*17.)+vec3(uT*.5,0,uT*.9))*.45;
   float pulse=.80+.45*smoothstep(.25,.75,ns(vec3(p*2.2)+vec3(uT*.12,-uT*.38,uT*.27)));
   float em=max(g0.a*(.50+1.05*br)*pulse-.10,0.);
+  // The coal bed (everything low down) ebbs and flows more than the logs do. Each patch follows the air
+  // reaching it, individual coals run a little ahead or behind, and the gaps deep between them are hottest.
+  float coal=smoothstep(.27,.19,p.y);
+  float own=ns(vec3(p.x*9.,p.z*9.+4.,uT*.42));
+  float breath=(.42+.95*coalAir(p,uT))*(.72+.56*own)*(.85+.75*(1.-g2.y));
+  // The glowing char on the logs follows the same air a moment later, and more gently.
+  float deep=.64+.58*coalAir(p,uT-1.2);
+  em*=mix(deep,breath,coal);
   float gw=em*em*2.1; gw=gw/(1.+.55*gw);                       // levels off, so embers stay orange instead of turning white
-  // The .68 at the end is the overall strength of the glow.
-  col+=mix(vec3(1.,.050,.003),vec3(1.,.135,.012),smoothstep(.35,1.25,em))*gw*.68;
+  // The .68 below is the overall strength of the glow on the logs, and the .95 is for the coals.
+  col+=mix(vec3(1.,.050,.003),vec3(1.,.135,.012),smoothstep(.35,1.25,em))*gw*mix(.68,.95,coal);
+  // At their brightest, coals turn from red to a clear orange.
+  col+=vec3(.55,.16,.018)*coal*smoothstep(.75,1.7,em);
   // Three sheets of flame: far behind the logs, just behind the front log, and in front of it.
   vec4 a=layer(uC,rd,-.60,dep,-1.,vec2(.05,.0),3.)*.6, b=layer(uA,rd,-.24,dep,1.,vec2(0),1.), c=layer(uB,rd,.17,dep,1.,vec2(0),6.)*.62;
   // Flames add light, and hide a little of what is behind them. The 3.6 is flame brightness.
@@ -671,9 +693,10 @@ const start = () => {
   // level: position in HEIGHTS. W, H: picture size. G: the saved hearth. hdr: the picture before final colours.
   // baked: how many passes are done.
   let level = 0, W = 0, H = 0, G, hdr, bloom = [], baked = 0;
-  // The viewer's settings, remembered between visits. power is flame size, from .4 to 1.6.
+  // The viewer's settings, remembered between visits. power is flame size:
+  // .1 (shown as 0%) is little more than coals, 1 is normal (50%) and 1.6 is the largest (100%).
   let power = 1, volume = .7, muted = false;
-  try { const s = JSON.parse(localStorage.getItem('fireplace') || '{}'); if (s.power >= .4 && s.power <= 1.6) power = s.power; if (s.volume >= 0 && s.volume <= 1) volume = s.volume; } catch {}
+  try { const s = JSON.parse(localStorage.getItem('fireplace') || '{}'); if (s.power >= .1 && s.power <= 1.6) power = s.power; if (s.volume >= 0 && s.volume <= 1) volume = s.volume; } catch {}
   const save = () => { try { localStorage.setItem('fireplace', JSON.stringify({power, volume})); } catch {} };
 
   // Choose the picture size for this window, rebuild everything that depends on it, and start the bake again.
@@ -797,19 +820,20 @@ const start = () => {
   let nextCrack = 1, nextPop = 3, nextPat = 0, flurry = 0, spot = 0;
   // Decides when to make a sound. Called 60 times a second. Bigger flames crackle and pop more often.
   const crackle = T => {
+    const lively = Math.max(.4, power);                   // a very low fire still crackles steadily
     if (T > nextPat) {                                    // a steady, quiet patter underneath
-      tick(.055 + .13 * Math.random(), rnd(.6, -.6)); nextPat = T + rnd(.24, .07) / Math.sqrt(power);
+      tick(.055 + .13 * Math.random(), rnd(.6, -.6)); nextPat = T + rnd(.24, .07) / Math.sqrt(lively);
     }
     // Louder crackles on top, in little runs that come from one spot in the logs.
     if (T > nextCrack) {
       tick(.09 + .36 * Math.pow(Math.random(), 1.9), spot + rnd(.12, -.12));
       if (flurry-- > 0) nextCrack = T + .02 + .11 * Math.random();
-      else { flurry = Math.round(rnd(9, 3)); spot = rnd(.55, -.55); nextCrack = T + rnd(.5, .2) / Math.sqrt(power); }
+      else { flurry = Math.round(rnd(9, 3)); spot = rnd(.55, -.55); nextCrack = T + rnd(.5, .2) / Math.sqrt(lively); }
       if (Math.random() < .03) burst(1);
     }
     // Pops, each with a burst of sparks from the same place.
     // rnd(6.4, 2) is the gap in seconds: raise the numbers for fewer pops.
-    if (T > nextPop) { const x = rnd(.6, -.6); pop(rnd(.75, .35), x); burst(Math.round(rnd(14, 3)), x, rnd(1.4, .9)); nextPop = T + rnd(6.4, 2) / power; }
+    if (T > nextPop) { const x = rnd(.6, -.6); pop(rnd(.75, .35), x); burst(Math.round(rnd(14, 3)), x, rnd(1.4, .9)); nextPop = T + rnd(6.4, 2) / lively; }
   };
 
   /* --------------------------------------------------------------- loop */
@@ -874,6 +898,12 @@ const start = () => {
     if (isFull()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
     else if (rq) try { const r = rq.call(d, {navigationUI: 'hide'}); if (r && r.catch) r.catch(() => {}); } catch {}
   };
+  // Up and Down: six steps from smallest to normal, and six more to the largest.
+  const setPower = dir => {
+    const size = power < 1 || (power === 1 && dir < 0) ? .15 : .1;
+    power = Math.max(.1, Math.min(1.6, +(power + dir * size).toFixed(2)));
+    say(`Flames ${Math.round(power <= 1 ? (power - .1) / .9 * 50 : 50 + (power - 1) / .6 * 50)}%`);
+  };
   let begun = false;
   // Enter or a click: start the sound, hide the instructions and switch full screen.
   const begin = toggle => { audio(); awake(); $('hint').className = 'gone'; if (toggle || !begun) full(); begun = true; };
@@ -886,7 +916,7 @@ const start = () => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const k = e.key;
     if (k === 'Enter' || k === ' ' || k === 'f' || k === 'F') { if (e.repeat) return; begin(true); }
-    else if (k === 'ArrowUp' || k === 'ArrowDown') { audio(); power = Math.max(.4, Math.min(1.6, +(power + (k === 'ArrowUp' ? .1 : -.1)).toFixed(2))); say(`Flames ${Math.round((power - .4) / 1.2 * 100)}%`); save(); }
+    else if (k === 'ArrowUp' || k === 'ArrowDown') { audio(); setPower(k === 'ArrowUp' ? 1 : -1); save(); }
     else if (k === 'ArrowRight' || k === 'ArrowLeft') { audio(); muted = false; volume = Math.max(0, Math.min(1, +(volume + (k === 'ArrowRight' ? .1 : -.1)).toFixed(2))); setVol(); say(`Volume ${Math.round(volume * 100)}%`); save(); }
     else if (k === 'm' || k === 'M') { audio(); muted = !muted; setVol(); say(muted ? 'Sound off' : 'Sound on'); }
     else return;
