@@ -122,8 +122,10 @@ vec3 rayDir(vec2 px){ vec2 q=(2.*px-uRes)/uRes.y*tanF(); return normalize(FW+vec
 // The logs, shared by the picture and the gas simulation, so that flames treat them as solid.
 // Their positions come from LAYOUTS, further down.
 //   uLogA  one end (xyz) and radius (w)           uLogB  the other end (xyz) and how burnt through it is (w)
-//   uLogC  where along the log it is burnt through (x, from 0 to 1) and how long that stretch is (y)
-//   burnt  how eaten away the log is at distance h along it. Above 1, it has burnt right through into two pieces.
+//   uLogC  where along the log it is burnt (x, from 0 to 1), how long that stretch is (y), and how uneven (z)
+//   burnt  how eaten away the log is at distance h along it. If uLogB.w is above 1, the log has burnt right through:
+//          a stretch of it is missing (y to each side of x), and the ends beside the gap are only a little thinner.
+//   gone   how far h is inside that missing stretch. Negative means there is still wood here.
 //   bend   the gentle curve of a log, as an offset from its straight centre line
 //   logSD  distance from p to the nearest log, ignoring bark detail. Negative means inside the wood.
 //   lean   how far back a sheet of flame stands at height y. The front sheet isn't flat: it starts behind the
@@ -132,14 +134,17 @@ const LOGS = `
 const int NL=5;
 uniform vec4 uLogA[5],uLogB[5],uLogC[5];
 void logI(int i,out vec3 a,out vec3 b,out float r){ a=uLogA[i].xyz; b=uLogB[i].xyz; r=uLogA[i].w; }
-float burnt(int i,float h,float L){ float t=(h-uLogC[i].x*L)/uLogC[i].y; return uLogB[i].w*exp(-t*t); }
+float gone(int i,float h,float L){ return uLogB[i].w>1.?uLogC[i].y-abs(h-uLogC[i].x*L):-9.; }
+float burnt(int i,float h,float L){
+  if(uLogB[i].w>1.){ float x=min(gone(i,h,L),0.)/.17; return .16*exp(-x*x); }
+  float t=(h-uLogC[i].x*L)/uLogC[i].y; return uLogB[i].w*exp(-t*t); }
 vec2 bend(float h,float s){ return .035*vec2(sin(h*2.3+s),cos(h*1.9+s)); }
 float logSD(vec3 p){
   float d=9.;
   for(int i=0;i<NL;i++){ vec3 a,b; float r; logI(i,a,b,r); if(r<=0.) continue;
     float L=length(b-a); vec3 ax=(b-a)/L, u=normalize(cross(ax,vec3(.13,1,.21))), v=cross(ax,u), q=p-a; float h=dot(q,ax);
     vec2 c=vec2(dot(q,u),dot(q,v))+bend(h,float(i)*13.7);
-    d=min(d,max(length(c)-r*(1.-burnt(i,h,L))*1.03,abs(h-L*.5)-L*.5)); }
+    d=min(d,max(length(c)-r*(1.-burnt(i,h,L))*1.03,max(abs(h-L*.5)-L*.5,gone(i,h,L)))); }
   return d;
 }
 float lean(float z,float y){ return z>0.?mix(.19,z,smoothstep(.15,.27,y)):z; }
@@ -210,11 +215,16 @@ float logD(vec3 p,int i,bool fine,out vec4 info){
   float s=float(i)*13.7;
   c+=bend(h,s);
   // R is the radius left here after burning. The fine patterns keep using r, so they don't stretch.
-  float bt=burnt(i,h,L), R=r*(1.-bt);
+  float bt=burnt(i,h,L), R=r*(1.-bt), gn=gone(i,h,L), h0=h;
   float rad=length(c), cap=abs(h-L*.5)-L*.5;
+  // Close to a burnt-through end, stop the bark changing along the log. Only long strips of grain are left there,
+  // and bumps running across them would cut pieces loose. h0 keeps the true position.
+  if(gn>-9.){ float mid=uLogC[i].x*L; h=mid+(h<mid?-1.:1.)*max(abs(h-mid),uLogC[i].y+.10); }
+  // Uneven burning: the fire has eaten deeper into some sides than others.
+  if(uLogC[i].z>0.) R*=1.-uLogC[i].z*(.10+.9*smoothstep(.02,.3,bt))*.55*(ns(vec3(c/max(rad,.001)*1.3,h*6.+s+5.))-.35);
   info=vec4(h,rad/r,0.,cap);
   // Far away? A rough answer is enough, and it saves a lot of work.
-  float dB=max(rad-R-r*.16,cap);
+  float dB=max(rad-R-r*.16,max(cap,gn-.17));
   if(dB>.09) return dB-.04;
   // n is the direction out from the core. big gives the log lumps and hollows.
   vec2 n=c/max(rad,.001);
@@ -255,7 +265,23 @@ float logD(vec3 p,int i,bool fine,out vec4 info){
   // Roughen the sawn end, then join it to the side with a soft corner instead of a sharp edge.
   float e=cap+.03*(ns(vec3(c*22.,s))-.5)+.02*sin(atan(c.y,c.x)*3.+s);
   float dd=rad-rr; float k=.03; float m=clamp(.5+.5*(dd-e)/k,0.,1.);
-  return mix(e,dd,m)+k*m*(1.-m);
+  float res=mix(e,dd,m)+k*m*(1.-m);
+  // A burnt-through end. The wood breaks off unevenly: some strips of grain reach further than others, and the
+  // char between them has crumbled away. sp is large at the tips of the splinters and small in the hollows.
+  if(gn>-.24){
+    vec3 g=vec3(c,(h0>uLogC[i].x*L?3.:0.)+s);
+    float sp=1.-abs(2.*ns(g*vec3(25.,25.,1.))-1.), lump=ns(g*vec3(19.,19.,1.)+7.), bit=ns(vec3(c*75.,g.z));      // these vary across the log, never along it, so no chips can float free
+    // slant tips the whole break to one side, a different way for each log. The next three are big chunks, splinters and crumbs.
+    float slant=dot(c,vec2(cos(s*2.1),sin(s*2.1)))*.12;
+    // The last term holds back the thin slivers right at the rim.
+    float cut=gn+slant+.19*(lump-.5)-.12*(sp-.5)+.035*(bit-.5)+.015*smoothstep(.80,1.,rad/max(R,.01));
+    float face=smoothstep(-.035,.0,cut);
+    info.z=max(info.z,.72*smoothstep(-.13,-.03,cut));       // the last stretch before the break is burnt black
+    info.z=mix(info.z,smoothstep(.40,.85,sp+.5*(bit-.5))*.85,face);
+    if(fine) gC=mix(gC,vec4(0.,bit,gC.z,1.9-.8*sp),face);  // black at the tips, glowing down in the hollows
+    res=max(res,cut*.45);                                 // the .45 allows for how steep the splinters are
+  }
+  return res;
 }
 // Height of the ash and coal heap: a smooth mound under the grate.
 float bedH(vec2 p){ return .17*exp(-p.x*p.x/.85-(p.y+.14)*(p.y+.14)/.16); }
@@ -299,7 +325,7 @@ float map(vec3 p,bool fine,out float mat,out vec4 info){
   // Coals, then grate, then logs. Whichever is nearest wins.
   vec2 id; float c=coalD(p,id); if(p.z<.62&&c<d+.0015){ d=c; mat=3.; info=vec4(id,0,0);}
   float g=grateD(p); if(g<d){d=g;mat=4.;}
-  if(p.y<1.2) for(int i=0;i<NL;i++){ if(uLogA[i].w<=0.) continue; vec4 f; float l=logD(p,i,fine,f); if(l<d){d=l;mat=2.;cellv=gC;info=f; info.w=f.w+100.*float(i+1);} }
+  if(p.y<1.6) for(int i=0;i<NL;i++){ if(uLogA[i].w<=0.) continue; vec4 f; float l=logD(p,i,fine,f); if(l<d){d=l;mat=2.;cellv=gC;info=f; info.w=f.w+100.*float(i+1);} }
   return d;
 }
 // Shortcuts when only the distance matters: S is the simple version, F the finely detailed one.
@@ -686,7 +712,10 @@ void main(){
   o=vec4(c+n*(1.3/255.+.010*(1.-c)*c),1); }`;
 
 // ARRANGEMENTS OF LOGS. Keys 1 to 4 switch between them.
-// Each log: one end x, y, z, radius,   other end x, y, z,   how burnt through, where along it, how long a stretch.
+// Each log: one end x, y, z, radius,   other end x, y, z,   how burnt through, where along it, how long a stretch,
+//           and how unevenly it has burnt (0 to 1, can be left out).
+// A log with "how burnt through" above 1 has a piece missing, with jagged glowing ends. Placing the missing piece
+// at the very end of a log (where = 1) makes a stump that is sawn at one end and burnt off at the other.
 // The positions were calculated so that every log rests on something and none overlap. Moving one by hand
 // means moving whatever touches it too. The lumps in the bark count: a log that rests on a smooth cylinder
 // can still hang in the air above the real surface.
@@ -699,23 +728,25 @@ const LAYOUTS = [
     [0.426, 0.677, -0.365, 0.075,   1.04, 0.654, -0.468,   0.2, 0.5, 0.2],
   ]},
   {name: 'Burnt through', logs: [
-    [-1.12, 0.379, -0.42, 0.205,   1.05, 0.474, -0.459,   0.1, 0.5, 0.35],
-    [-1.04, 0.353, 0.078, 0.155,   1, 0.383, 0.093,   1.35, 0.5, 0.27],
-    [-0.84, 0.646, 0.121, 0.118,   0.3, 0.73, -0.461,   0.35, 0.62, 0.2],
-    [0.88, 0.66, 0.119, 0.1,   -0.06, 0.933, -0.36,   0.45, 0.55, 0.18],
+    [-1.02, 0.363, -0.399, 0.2,   1.12, 0.464, -0.478,   0.1, 0.42, 0.35, 0.3],
+    [-1.06, 0.351, 0.03, 0.16,   0.16, 0.381, 0.12,   1.3, 1, 0.38, 0.5],
+    [-0.72, 0.624, 0.122, 0.11,   0.46, 0.715, -0.472,   0.25, 0.62, 0.28, 0.5],
+    [0.8, 0.499, 0.118, 0.085,   0.12, 0.891, -0.31,   0.25, 0.5, 0.3, 0.6],
+    [0.98, 0.329, 0.119, 0.125,   0.36, 0.232, -0.021,   1.3, 1, 0.15, 0.5],
   ]},
   {name: 'Open fan', logs: [
-    [-1.1, 0.38, -0.469, 0.205,   1.08, 0.472, -0.508,   0.12, 0.5, 0.4],
-    [-0.98, 0.298, 0.15, 0.12,   -0.419, 0.846, -0.488,   0.2, 0.6, 0.2],
-    [0.98, 0.342, 0.141, 0.125,   0.4, 0.851, -0.484,   0.25, 0.55, 0.2],
-    [-0.42, 0.321, 0.1, 0.085,   0.44, 0.277, 0.14,   0.55, 0.5, 0.16],
+    [-1.04, 0.372, -0.451, 0.2,   1.12, 0.453, -0.475,   0.12, 0.6, 0.4, 0.4],
+    [-1.07, 0.263, 0.145, 0.11,   -0.22, 0.829, -0.487,   0.22, 0.6, 0.3, 0.5],
+    [0.82, 0.3, 0.116, 0.135,   0.5, 0.873, -0.488,   0.25, 0.5, 0.3, 0.5],
+    [-0.52, 0.285, 0.13, 0.1,   0.16, 0.375, -0.02,   1.3, 1, 0.28, 0.5],
+    [0.56, 0.261, -0.06, 0.07,   0.2, 0.222, 0.15,   1.3, 1, 0.05, 0.5],
   ]},
   {name: 'Teepee', logs: [
-    [-1, 0.335, -0.5, 0.16,   0.98, 0.422, -0.52,   0.25, 0.5, 0.35],
-    [-0.86, 0.291, 0.111, 0.11,   0.14, 1.338, -0.23,   0.28, 0.5, 0.25],
-    [0.88, 0.324, 0.073, 0.105,   -0.098, 1.177, -0.394,   0.32, 0.45, 0.25],
-    [0.36, 0.606, -0.52, 0.08,   -0.022, 0.936, -0.421,   0.2, 0.5, 0.2],
-    [-0.46, 0.295, 0.14, 0.085,   0.42, 0.246, 0.12,   0.6, 0.5, 0.18],
+    [-0.9, 0.325, -0.5, 0.155,   1.08, 0.411, -0.5,   0.2, 0.6, 0.4, 0.4],
+    [-0.82, 0.244, 0.107, 0.105,   0.42, 1.323, -0.244,   0.22, 0.4, 0.4, 0.5],
+    [0.81, 0.256, 0.074, 0.115,   0.121, 1.166, -0.386,   0.25, 0.45, 0.35, 0.6],
+    [-0.27, 0.249, -0.201, 0.07,   0.3, 1.022, -0.561,   0.25, 0.4, 0.3, 0.5],
+    [0.3, 0.276, 0.15, 0.085,   -0.34, 0.221, 0.02,   1.3, 1, 0.21, 0.5],
   ]},
 ];
 
