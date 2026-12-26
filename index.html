@@ -7,16 +7,20 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#000000">
 <style>
+/* The page is just a black background with a full-window canvas. Everything you see burning is drawn into it. */
 :root{color-scheme:dark}
 html,body{margin:0;height:100%;background:#000;overflow:hidden}
 body{font:500 clamp(16px,1.5vw,34px)/1.4 "Avenir Next","Segoe UI",Roboto,system-ui,sans-serif;color:#f6dcc0;cursor:default;-webkit-user-select:none;user-select:none}
+/* The script adds .idle when the mouse has been still for a while, which hides the pointer. */
 body.idle{cursor:none}
 canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+/* #hint: the instructions shown at the start. #level: the brief "Flames 60%" / "Volume 70%" readout. */
 #hint,#level{position:fixed;left:50%;transform:translateX(-50%);transition:opacity .9s;pointer-events:none;text-align:center;text-shadow:0 1px 8px #000,0 0 2px #000}
 #hint{bottom:5vh;width:min(90vw,48em)}
 #hint b{display:block;font-size:1.25em;font-weight:600;color:#fff0dc}
 #level{top:6vh;opacity:0}
 .gone{opacity:0!important}
+/* #fail: a full-screen message, shown only if the device can't run the fire. */
 #fail{position:fixed;inset:0;display:none;place-content:center;padding:8vw;text-align:center}
 </style>
 </head>
@@ -27,19 +31,69 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
 <div id="fail"></div>
 
 <script>
+/*
+  HOW THIS WORKS
+  ==============
+  The picture is made of two halves that are computed separately and then combined.
+
+  1. THE HEARTH (bricks, logs, coals, grate) never moves. It is a 3D scene described by maths
+     rather than by a model file. It is drawn once, slowly and carefully, over the first 56 frames,
+     and the result is saved in textures: what colour each pixel is, how far away it is, and how much
+     light it would receive from the left, middle, right and bottom of the fire. This is "the bake".
+
+  2. THE FIRE moves constantly. It is a small fluid simulation: a grid of velocities (which way is
+     the hot gas moving?) that carries a second grid of "flame life" (how much is left to burn?).
+     Three separate simulations run side by side and are shown as three sheets at different depths,
+     so flames can pass behind and in front of the logs.
+
+  Every frame:
+     simulate the gas  ->  measure how bright the fire is  ->  relight the saved hearth with that
+     ->  draw the flames, embers and sparks on top  ->  add glow  ->  convert to screen colours.
+
+  The sound is also generated live, from very short bursts of filtered noise. No media files are used.
+
+  WHERE TO FIND THINGS
+     GLSL ......... programs that run on the graphics chip: NOISE, CAM, BAKE, the fluid steps
+                    (CURL, FORCE, DIV, JAC, GRAD, DYE), COMP, sparks, glow, FINAL
+     plumbing ..... small helpers around WebGL
+     state ........ settings, screen size and the bake
+     fire, sparks, sound, loop, controls ... what their names say
+
+  READING THE SHADERS
+     - Each shader is a string of GLSL. main() runs once for every pixel, all of them in parallel.
+     - Shader inputs start with "u" (uniforms: same value for every pixel). Outputs are o, o0, o1, o2.
+     - World units: x is left/right, y is up, z is towards the viewer. The hearth is about 3 units wide,
+       so one unit is roughly 30 cm. The floor is y = 0 and the back wall is z = -1.1.
+     - smoothstep(a, b, x) is a soft switch: 0 below a, 1 above b, a smooth ramp between them.
+     - mix(a, b, t) blends from a to b as t goes from 0 to 1.
+     - Many numbers were chosen by eye against photos of real fires. They are not physical constants.
+       The comments point out the ones worth changing.
+*/
 {
+// Shorthand for finding an element by its id.
 const $ = id => document.getElementById(id);
 const canvas = $('c');
+// WebGL 2 is the browser's interface to the graphics chip.
 const gl = canvas.getContext('webgl2', {alpha:false, antialias:false, powerPreference:'high-performance'});
+// Replaces the fire with a plain message when it cannot run.
 const fail = msg => { $('fail').style.display = 'grid'; $('fail').textContent = msg; $('hint').className = 'gone'; };
 
-/* ------------------------------------------------------------------ GLSL */
+/* ------------------------------------------------------------------ GLSL
+   Programs for the graphics chip, stored as text and compiled at startup. */
 
+// The first lines every shader needs: language version and number precision.
 const HEAD = `#version 300 es
 precision highp float; precision highp int; precision highp sampler2D;
 `;
+// Vertex shader for full-screen passes. It draws one oversized triangle that covers the whole target,
+// so the fragment shader runs once per pixel. uv runs from (0,0) bottom left to (1,1) top right.
 const VS = HEAD + `out vec2 uv; void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=vec4(p*2.-1.,0,1);} `;
 
+// Randomness. Graphics chips have no random(), so these functions scramble a position into a number.
+// The same position always gives the same number, which keeps textures from crawling.
+//   h11, h13, h22  hashes: raw random values (the digits say how many values come out, then how many go in)
+//   ns             smooth noise: blends the random values at the 8 corners of a cube, giving soft blobs from 0 to 1
+//   fbm            four layers of ns, each finer and fainter, for a natural rough look
 const NOISE = `
 float h11(float n){ return fract(sin(n*127.1)*43758.5453); }
 float h13(vec3 p){ p=fract(p*.1031); p+=dot(p,p.zyx+31.32); return fract((p.x+p.y)*p.z); }
@@ -50,7 +104,11 @@ float ns(vec3 p){ vec3 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);
 float fbm(vec3 p){ float a=.5,s=0.; for(int i=0;i<4;i++){ s+=a*ns(p); p=p*2.03+7.1; a*=.5; } return s; }
 `;
 
-// Camera shared by the bake, the compositor and the sparks.
+// Camera shared by the bake, the compositor and the sparks, so that everything lines up.
+//   RO      where the viewer's eye is
+//   FW, UP  which way it looks, and which way is up
+//   tanF    how wide the view is; it widens on narrow screens so the logs still fit
+//   rayDir  the direction in which a given pixel is looking
 const CAM = `
 uniform vec2 uRes;
 const vec3 RO=vec3(0.,1.02,4.6);
@@ -60,22 +118,39 @@ float tanF(){ return .222*max(1.,1.55/(uRes.x/uRes.y)); }
 vec3 rayDir(vec2 px){ vec2 q=(2.*px-uRes)/uRes.y*tanF(); return normalize(FW+vec3(q.x,0,0)+UP*q.y); }
 `;
 
-/* The hearth. It never moves, so it is path-marched once, over a few dozen
-   passes, into textures: colour, light received from each part of the fire, depth. */
+/* THE BAKE: draws the hearth.
+
+   The scene is a "signed distance function": map(p) answers "how far is point p from the nearest
+   surface?". To find what a pixel sees, start at the eye and step along its line of sight by that
+   distance, again and again, until the distance is almost zero. That is called ray marching.
+
+   Each pass looks through a slightly different point in every pixel and picks random points in the fire
+   as light sources. Averaging the 56 passes gives smooth edges and soft shadows.
+
+   It writes three textures:
+     o0  surface colour (rgb) and how strongly the spot glows as an ember (a)
+     o1  light received from the left, centre and right of the fire, and from the ember bed
+     o2  distance from the eye (x) and how tucked-away the spot is (y) */
 const BAKE = HEAD + NOISE + CAM + `
 uniform float uSeed;
 layout(location=0) out vec4 o0; layout(location=1) out vec4 o1; layout(location=2) out vec4 o2;
 
+// Distance from p to the straight line between a and b. Used for the bars of the grate.
 float seg(vec2 p,vec2 a,vec2 b){ vec2 q=p-a,d=b-a; return length(q-d*clamp(dot(q,d)/dot(d,d),0.,1.)); }
 
-// bricks: x = face mask, yz = brick id
+// Brick pattern on a flat surface. Returns x = 1 on a brick and 0 on mortar, and yz = which brick it is.
 vec3 brick(vec2 p,vec2 size){
+  // Shift every other row by half a brick, plus a small random amount.
   p/=size; float row=floor(p.y); p.x+=.5*mod(row,2.)+.07*(h11(row)-.5);
   vec2 id=vec2(floor(p.x),row), f=(fract(p)-.5)*size;
+  // Wobble the edges so the bricks are not perfect rectangles.
   f+= (vec2(ns(vec3(p*9.,1.)),ns(vec3(p*9.,5.)))-.5)*.007+(vec2(ns(vec3(p*38.,2.)),ns(vec3(p*38.,6.)))-.5)*.007;
+  // Distance to the edge of this brick; .026 is half the width of the mortar.
   vec2 q=abs(f)-size*.5+.026; float d=length(max(q,0.))+min(max(q.x,q.y),0.);
   return vec3(1.-smoothstep(-.010,.014,d),id);
 }
+// Unwraps a point on any wall to flat brick coordinates. The front face, the side walls, the back wall
+// and the upright bricks over the opening each need a different direction.
 vec2 wallUV(vec3 p,out vec2 size){
   size=vec2(.70,.215);
   float w=1.62-.2*(.35-p.z);
@@ -83,6 +158,8 @@ vec2 wallUV(vec3 p,out vec2 size){
   if(abs(p.x)>w-.06&&p.z>-1.07) return p.zy+vec2(.13,0.);
   return p.xy;
 }
+// Distance to the walls: a solid block with a tapering box cut out of it, plus the arched top of the opening.
+// w is half the width of the opening, which narrows towards the back.
 float wallD(vec3 p){
   float w=1.62-.2*(.35-p.z);
   float cav=max((abs(p.x)-w)*.98,-(p.z+1.1));
@@ -90,7 +167,8 @@ float wallD(vec3 p){
   vec3 q=vec3(0.,1.66-.05*p.x*p.x-p.y,max(p.z-.35,.02-p.z));
   return min(d,max(q.y,q.z));
 }
-// logs: a, b, radius, seed
+// The five logs. Each one runs from point a to point b with radius r. Move these to rearrange the fire.
+//   0 back, 1 front, 2 and 3 crossed on top, 4 a small one at the back right
 const int NL=5;
 void logI(int i,out vec3 a,out vec3 b,out float r){
   if(i==0){a=vec3(-1.12,.43,-.40);b=vec3(1.05,.41,-.46);r=.205;}
@@ -99,50 +177,70 @@ void logI(int i,out vec3 a,out vec3 b,out float r){
   else if(i==3){a=vec3(.86,.585,.17);b=vec3(-.14,.90,-.30);r=.108;}
   else {a=vec3(.30,.63,-.30);b=vec3(1.02,.66,-.40);r=.09;}
 }
-vec4 gC,cellv;   // log surface detail: x = ash rim, y = per-block random, z = wood grain, w = how charred
-// returns distance; info = (along, radial fraction, fissure, end cap)
+// Surface detail that logD works out as it goes, kept here for the colouring code further down:
+//   x = pale rim round a char block, y = a random value per block, z = wood grain, w = how charred (0 to 1)
+// gC is the log just measured. cellv is the one that turned out to be nearest.
+vec4 gC,cellv;
+// Distance to log i. When fine is true it also carves the bark, grain and char, which is slow,
+// so the shadow and marching steps leave it off.
+// info = (distance along the log, distance from its core, how deep in a crack, distance past the sawn end)
 float logD(vec3 p,int i,bool fine,out vec4 info){
   vec3 a,b; float r; logI(i,a,b,r);
+  // Set up coordinates that follow the log: h runs along it, and c is the position across it.
   float L=length(b-a); vec3 ax=(b-a)/L, u=normalize(cross(ax,vec3(.13,1,.21))), v=cross(ax,u);
   vec3 q=p-a; float h=dot(q,ax); vec2 c=vec2(dot(q,u),dot(q,v));
+  // s makes each log random in its own way. The next line bends the log so it is not a straight pipe.
   float s=float(i)*13.7;
   c+=.035*vec2(sin(h*2.3+s),cos(h*1.9+s));
   float rad=length(c), cap=abs(h-L*.5)-L*.5;
   info=vec4(h,rad/r,0.,cap);
+  // Far away? A rough answer is enough, and it saves a lot of work.
   float dB=max(rad-r*1.16,cap);
   if(dB>.09) return dB-.04;
+  // n is the direction out from the core. big gives the log lumps and hollows.
   vec2 n=c/max(rad,.001);
   float big=ns(vec3(n*1.1,h*1.7+s))-.5;
-  float fis=1.-abs(2.*fbm(vec3(n*r*26.,h*3.2+s))-1.);           // long bark fissures
-  float crs=1.-abs(2.*ns(vec3(n*r*20.+3.,h*15.+s))-1.);         // charcoal cross-cracks
+  float fis=1.-abs(2.*fbm(vec3(n*r*26.,h*3.2+s))-1.);           // long splits in the bark
+  float crs=1.-abs(2.*ns(vec3(n*r*20.+3.,h*15.+s))-1.);         // short cracks across it
   float f=smoothstep(.72,.99,fis)+.55*smoothstep(.82,1.,crs);
   info.z=clamp(f,0.,1.);
   float rr=r*(1.+.24*big)-.021*f;
   if(fine){
-    // burnt wood checks into small blocks: long splits along the grain, staggered cross-cracks between them
+    // Burnt wood splits into small blocks: long cracks along the grain, with staggered cracks between them.
+    // ch: how charred this spot is. Highest near the heart of the fire, with a ragged edge.
     float ch=1.-smoothstep(.44,.80,length((p-vec3(0.,.36,-.10))*vec3(.80,1.05,.9))+(ns(p*4.5+s)-.5)*.75);
+    // Wrap a grid round the log. au counts strips around it (N in all) and hu counts blocks along a strip.
+    // wob and wo2 are noise that keeps the lines from being ruler-straight. ln is the length of a block.
     float N=floor(r*6.2832/.058), wob=ns(vec3(n*2.2,h*3.5+s))-.5, wo2=ns(vec3(n*7.,h*11.+s))-.5;
     float au=(atan(n.y,n.x)/6.2832+.5)*N+wob*1.8+wo2*.42, row=floor(au), rid=mod(row,N);
     float ln=.045+.085*h11(rid+s), hu=h/ln+h11(rid*3.1+s)*9.+wo2*.38+wob*.8, col=floor(hu);
+    // ed: distance from this spot to the edges of its block. hs: random numbers belonging to this block.
     vec2 fr=.5-abs(fract(vec2(au,hu))-.5); vec2 ed=fr*vec2(.058,ln);
     vec2 hs=h22(vec2(rid+s,col));
+    // Crack widths differ from place to place, and some cross-cracks are left out. ck is 1 inside a crack.
     float wL=.0022+.0058*h11(rid*1.7+s), wC=.0010+.0048*hs.x*hs.x;
     float ck=max(1.-smoothstep(wL*.45,wL+.0035,ed.x),(1.-smoothstep(wC*.45,wC+.003,ed.y))*step(.30,hs.y)*(.55+.45*hs.x));
-    // hairline cracks splitting some blocks again
+    // Very thin cracks that split some of the blocks again.
     float hl=(1.-smoothstep(.0006,.0026,abs(fract(hu)-.5+wo2*.3)*ln))*step(.55,hs.x)*.55; ck=max(ck,hl);
     float ps=min(ed.x,ed.y);
     float gr=ns(vec3(n*r*120.,h*5.+s))*.6+ns(vec3(n*r*260.,h*11.+s))*.4;                 // straight fibre
+    // bk: cracks for unburnt bark. info.z then blends from bark cracks to char cracks as the wood gets more burnt.
     float bk=smoothstep(.70,.97,fis)+.35*smoothstep(.85,1.,crs)*step(.5,ns(vec3(n*3.,h*4.+s)));
     info.z=clamp(mix(bk,ck,ch),0.,1.);
+    // rr is the final radius here: cut in at the cracks, with slightly rounded blocks at slightly different heights.
     rr=r*(1.+.24*big)-mix(.020*bk+.007*(gr-.5),.017*ck-.0045*smoothstep(0.,.018,ps)-.007*(hs.y-.5)*(1.-ck),ch);
     gC=vec4((1.-ck)*(1.-smoothstep(.003,.014,ps)),hs.x,gr,ch);
   }
   if(fine) rr+=.0065*(fbm(vec3(n*r*85.,h*60.+s))-.5);
+  // Roughen the sawn end, then join it to the side with a soft corner instead of a sharp edge.
   float e=cap+.03*(ns(vec3(c*22.,s))-.5)+.02*sin(atan(c.y,c.x)*3.+s);
   float dd=rad-rr; float k=.03; float m=clamp(.5+.5*(dd-e)/k,0.,1.);
   return mix(e,dd,m)+k*m*(1.-m);
 }
+// Height of the ash and coal heap: a smooth mound under the grate.
 float bedH(vec2 p){ return .17*exp(-p.x*p.x/.85-(p.y+.14)*(p.y+.14)/.16); }
+// Distance to the coals. The floor is divided into a grid, and most squares on the mound hold one coal:
+// a small rounded box with a random size, position and rotation. Checks the 9 nearest squares.
 float coalD(vec3 p,out vec2 id){
   id=vec2(0); float hb=bedH(p.xz); float base=p.y-hb;
   if(base>.14) return base-.07;
@@ -155,6 +253,8 @@ float coalD(vec3 p,out vec2 id){
     if(d<best){best=d;id=c+1.;} }
   return best;
 }
+// Distance to the iron grate: nine bars running front to back that turn up at the front,
+// two long bars across them, and two legs. The first line repeats a single bar nine times.
 float grateD(vec3 p){
   float x=p.x-.27*clamp(floor(p.x/.27+.5),-4.,4.);
   vec2 q=p.zy; float s=min(seg(q,vec2(-.72,.20),vec2(.30,.18)),seg(q,vec2(.30,.18),vec2(.39,.40)));
@@ -164,138 +264,203 @@ float grateD(vec3 p){
   vec2 lg=vec2(abs(p.x)-1.0,p.z-.24); d=min(d,max(length(lg)-.024,p.y-.16));
   return d;
 }
-// material: 1 brick 2 log 3 coal/ash 4 iron 5 hearth stone
+// The whole scene: distance to the nearest surface, whatever it is.
+// mat says what it is: 1 brick, 2 log, 3 coal or ash, 4 iron, 5 hearth stone.
 float map(vec3 p,bool fine,out float mat,out vec4 info){
+  // Walls. Close up, push the bricks out from the mortar and roughen them.
   float d=wallD(p); mat=1.; info=vec4(0);
   if(d<.12){ vec2 s; vec2 q=wallUV(p,s); vec3 b=brick(q,s);
     d-=.013*b.x+(fine?.013*(fbm(p*17.)-.5)+.012*(fbm(p*58.)-.5):0.)+.012*(h22(b.yz).x-.5)*b.x; }
+  // Floor. In front of the fire it is made of stone slabs with thin gaps.
   float fl=p.y+.0;
   if(p.z>.16){ vec2 g=vec2(p.x+.37,p.z-.36)/vec2(.92,.62); vec2 f=abs(fract(g)-.5)*vec2(.92,.62); float e=max(f.x-.46+.012,f.y-.31+.012);
     fl+=.012*smoothstep(0.,.012,e)-(fine?.008*(fbm(p*7.)-.5):0.); }
   if(fl<d){d=fl;mat=5.;}
+  // Coals, then grate, then logs. Whichever is nearest wins.
   vec2 id; float c=coalD(p,id); if(p.z<.62&&c<d+.0015){ d=c; mat=3.; info=vec4(id,0,0);}
   float g=grateD(p); if(g<d){d=g;mat=4.;}
   if(p.y<1.2) for(int i=0;i<NL;i++){ vec4 f; float l=logD(p,i,fine,f); if(l<d){d=l;mat=2.;cellv=gC;info=f; info.w=f.w+100.*float(i+1);} }
   return d;
 }
+// Shortcuts when only the distance matters: S is the simple version, F the finely detailed one.
 float mapS(vec3 p){ float m; vec4 i; return map(p,false,m,i); }
 float mapF(vec3 p){ float m; vec4 i; return map(p,true,m,i); }
 
+// Walks from a surface towards a light. Returns 0 if something is in the way, 1 if the light is visible.
 float shadow(vec3 p,vec3 l){
   vec3 d=l-p; float L=length(d); d/=L; float t=.02;
   for(int i=0;i<30;i++){ float h=mapS(p+d*t); if(h<.0025) return 0.; t+=max(h*.8,.014); if(t>L-.04) break; }
   return 1.;
 }
 void main(){
+  // New random numbers for this pixel in this pass.
   vec4 rs=vec4(h22(gl_FragCoord.xy+uSeed*17.13),h22(gl_FragCoord.yx+uSeed*31.7+91.));
+  // Look through a random point inside the pixel. Averaged over all passes, this smooths jagged edges.
   vec2 jit=vec2(h11(uSeed+1.),h11(uSeed+50.));
   vec3 rd=rayDir(floor(gl_FragCoord.xy)+jit);
+  // March from the eye until something is hit. t is the distance travelled, and p the point that was hit.
   float t=2.9,m=1.; vec4 inf;
   for(int i=0;i<130;i++){ float d=map(RO+rd*t,false,m,inf); if(d<.0012*t*.4||t>7.) break; t+=d*.72; }
   vec3 p=RO+rd*t; map(p,true,m,inf); vec4 cv=cellv;
+  // n: the direction the surface faces, found by checking how the distance changes around the point.
   vec2 e=vec2(.0028,-.0028);
   vec3 n=normalize(e.xyy*mapF(p+e.xyy)+e.yyx*mapF(p+e.yyx)+e.yxy*mapF(p+e.yxy)+e.xxx*mapF(p+e.xxx));
 
+  // Those checks overwrote cellv, so put back the value for this exact point.
   cellv=cv;
+  // What is this surface like?
+  //   al  colour          em  how much it glows by itself
+  //   ks  shininess       gl  how tight the shine is
+  // g and g2 are coarse and fine noise used to mottle every material.
   vec3 al=vec3(.2); float em=0.,ks=0.,gl=12.;
   float g=fbm(p*9.), g2=fbm(p*31.);
+  // --- Brick
   if(m<1.5){
     vec2 s; vec2 q=wallUV(p,s); vec3 b=brick(q,s); vec2 r=h22(b.yz+3.);
+    // Each brick gets its own shade, with some much darker ones. Then speckle, pale patches and mortar.
     vec3 c=mix(vec3(.20,.095,.062),vec3(.31,.185,.125),r.x); c=mix(c,vec3(.17,.075,.055),step(.78,r.y)*.8);
     c*=(.35+1.25*g2)*(.75+.5*ns(p*70.)); c=mix(c,vec3(.33,.27,.21),.5*smoothstep(.56,.72,g)); c=mix(vec3(.17,.15,.13)*(.4+1.1*g2),c,b.x);
-    // soot climbs the back wall in the shape of the fire
+    // Soot: a black plume up the back wall, plus some on the face above the opening.
     float inside=1.-smoothstep(.2,.36,p.z);
     float so=inside*smoothstep(1.75,.25,length(vec2(p.x*.95,(p.y-1.25)*.62)))*(.65+.6*g);
     so=max(so,(1.-inside)*smoothstep(.5,.0,abs(p.y-1.72))*smoothstep(1.3,.2,abs(p.x))*.55*(.4+g));
     al=mix(c,vec3(.034,.028,.025),clamp(so*1.25+inside*.22*(1.-g),0.,.93)); ks=.03;
   } else if(m<2.5){
+    // --- Log
+    // map() packed the log number and the end-cap distance into one value. Unpack them.
     float li=floor((inf.w+50.)/100.)-1.; float cap=inf.w-100.*(li+1.);
+    // heat: closeness to the heart of the fire. under: faces down. up: faces up, where ash settles.
     float heat=1.-smoothstep(.25,.98,length((p-vec3(0.,.42,-.12))*vec3(.92,.9,1.)));
     float under=smoothstep(.35,-.75,n.y), charr=cellv.w, up=smoothstep(-.2,.7,n.y+.3*n.z);
-    // unburnt: warm split wood with fibre, grey-brown bark plates left on it, scorched towards the fire
+    // Unburnt wood: warm split wood with visible grain, patches of grey-brown bark, scorched near the fire.
     vec3 wood=mix(vec3(.15,.080,.036),vec3(.40,.25,.125),smoothstep(.25,.75,cellv.z));
     vec3 rind=mix(vec3(.10,.075,.055),vec3(.27,.21,.155),g2)*(.6+.8*cellv.z);
     vec3 bark=mix(wood,rind,smoothstep(.42,.60,fbm(p*vec3(3.2,7.,7.)+li*5.)))*(.65+.6*g);
     bark*=mix(1.,.38,smoothstep(.02,.55,charr));
-    // burnt: near-black blocks of slightly different tone, each with a pale ash and ochre rim
+    // Burnt wood: near-black blocks in slightly different shades, some with a pale rim.
     vec3 ch=mix(vec3(.013,.012,.012),vec3(.050,.043,.038),cellv.y)*(.55+1.1*g2);
     ch+=vec3(.17,.125,.080)*cellv.x*smoothstep(.40,.66,g+.25*up)*(.35+.65*up);
+    // Blend the two by how charred the spot is, darken the cracks, then dust the top with grey ash.
     al=mix(bark,ch,smoothstep(.25,.75,charr));
     al*=1.-.86*inf.z;
     float ash=smoothstep(.54,.74,g2*.55+g*.45+cellv.y*.12)*smoothstep(.45,.9,charr)*(1.-inf.z)*up;
     al=mix(al,vec3(.33,.31,.29)*(.7+.6*g2),ash*.55);
+    // The sawn ends: growth rings, burnt round the outside.
     if(cap>-.022){ float rg=inf.y; vec3 w=mix(vec3(.42,.26,.13),vec3(.27,.15,.075),.5+.5*sin(rg*46.+g*7.)); w*=.55+.7*g2; w=mix(w,ch,clamp(smoothstep(.55,1.02,rg)+heat*1.2,0.,1.)); al=w; }
-    // like real char: the faces glow softly, the cracks between them stay dark, and only low down by the coals
+    // Ember glow. As in real char, the blocks glow and the cracks between them stay dark,
+    // mostly low down and underneath, near the coals. Raise the -.66 (towards 0) to make more of the log glow.
     float low=smoothstep(.80,.22,p.y);
     float hot=clamp(heat*.70-.66+under*.62+low*.46+(ns(p*3.4+li*9.)-.5)*1.7,0.,1.);
     em=hot*(.62+.45*g)*(1.-.92*smoothstep(.05,.6,inf.z))*(.50+.75*cellv.y)*smoothstep(.15,.85,charr);
     ks=.05; gl=18.;
   } else if(m<3.5){
+    // --- Coals and ash
+    // Coals are black with some ash on them. Ash is pale grey. Both glow more in the middle of the heap
+    // and less on top, where they have cooled.
     float hb=bedH(p.xz); float r=h22(inf.xy+2.).x; bool coal=inf.x!=0.;
     float hot=smoothstep(.03,.12,hb);
     al=mix(vec3(.20,.185,.17),vec3(.33,.31,.295),g2)*(.5+.6*g);
     if(coal){ al=mix(vec3(.028),al,smoothstep(.45,.75,g2+n.y*.18)*.8); }
     em=hot*(coal?.35+1.1*smoothstep(.25,.95,r):.55)*(.35+1.1*g)*mix(1.25,.5,smoothstep(.1,.9,n.y));
     if(!coal) em*=smoothstep(.40,.65,g2);
-  } else if(m<4.5){ al=vec3(.045,.040,.038)*(.6+.8*g2); ks=.5; gl=26.; em=.10*smoothstep(.8,.0,abs(p.x))*smoothstep(.3,.0,abs(p.y-.2))*g; }
-  else { al=mix(vec3(.15,.125,.11),vec3(.25,.21,.18),g)*(.65+.65*g2); al=mix(al,vec3(.05),.65*smoothstep(.9,.2,p.z)*g*1.4); ks=.10; gl=22.; }
+  } else if(m<4.5){
+  // --- Iron grate: dark and shiny, with a faint red glow in the middle
+  al=vec3(.045,.040,.038)*(.6+.8*g2); ks=.5; gl=26.; em=.10*smoothstep(.8,.0,abs(p.x))*smoothstep(.3,.0,abs(p.y-.2))*g; }
+  else {
+  // --- Hearth stone: grey-brown, darker near the fire, slightly shiny
+  al=mix(vec3(.15,.125,.11),vec3(.25,.21,.18),g)*(.65+.65*g2); al=mix(al,vec3(.05),.65*smoothstep(.9,.2,p.z)*g*1.4); ks=.10; gl=22.; }
 
+  // ao (ambient occlusion): corners and gaps receive less stray light. Step outwards from the surface;
+  // if other surfaces are close by, darken it.
   float ao=1.; for(int i=1;i<=4;i++){ float h=.045*float(i*i)*.6; ao-=(h-max(mapS(p+n*h),0.))*1.1/(h*4.+.12)*.42; } ao=clamp(ao,.04,1.);
 
+  // Four light sources: left, centre and right of the flames, and the ember bed.
+  // Each is a random point inside its area, so the averaged shadows come out soft.
   vec3 L[4];
   L[0]=vec3(-.62+(rs.x-.5)*.55,.62+rs.y*.55,-.12+(rs.z-.5)*.45);
   L[1]=vec3((rs.y-.5)*.6,.85+rs.z*.65,-.14+(rs.w-.5)*.45);
   L[2]=vec3(.62+(rs.z-.5)*.55,.62+rs.x*.55,-.12+(rs.y-.5)*.45);
   L[3]=vec3((rs.w-.5)*1.5,.17+rs.x*.2,-.12+rs.y*.62);
+  // For each light: how directly it hits the surface, plus shine, fading with distance, blocked by shadows.
+  // The four results are stored separately, so each part of the fire can brighten or dim later on.
   vec4 li; float amb=max(.0,1.-length(p-vec3(0,.6,-.2))*.36);
   for(int i=0;i<4;i++){ vec3 d=L[i]-p; float r2=dot(d,d); vec3 l=d/sqrt(r2);
     float nl=max(dot(n,l),0.); vec3 hv=normalize(l-rd); float sp=ks*pow(max(dot(n,hv),0.),gl)*(gl+8.)/25.;
     float w=(nl+sp/max(dot(al,vec3(.33)),.02)*nl)/(r2+.12);
     if(nl>0.) w*=shadow(p+n*.012,L[i]); else w=0.;
-    li[i]=w+ao*amb*.085;                                        // one soft bounce off the bricks
+    li[i]=w+ao*amb*.085;                                        // a little light bounced off the bricks
   }
   o0=vec4(al,em); o1=min(li,vec4(30.)); o2=vec4(t,ao,0,1);
 }`;
 
-/* Fire: incompressible gas on a grid, driven by the heat it carries. */
+/* THE FIRE: a fluid simulation on a flat grid, 3.2 units wide and 2 high.
+
+   Two things are stored for every cell:
+     velocity (uV)    which way the gas is moving, and how fast
+     flame life (uD)  1 where gas has just left the wood, falling to 0 when it has burnt out
+
+   Each 1/60 second goes through these steps:
+     CURL   find where the gas is spinning
+     FORCE  move the velocities along, then push on them: heat rises, draughts sway, eddies curl
+     DIV    find where gas is piling up or thinning out
+     JAC    work out the pressure that would even that out (repeated 22 times)
+     GRAD   apply that pressure, so that the gas flows round itself instead of bunching up
+     DYE    carry the flame along with the gas, burn it down a little, and add new flame at the logs
+
+   uPx is the size of one cell, uDt the time step, uT the time, uSd a random seed for this sheet,
+   and uPow the flame size chosen with the Up and Down keys. */
 const DOM = `const vec2 DOM=vec2(3.2,2.0);\n`;
+// CURL: how fast the gas is spinning at each point, from the differences between neighbouring cells.
 const CURL = HEAD + DOM + `in vec2 uv; uniform sampler2D uV; uniform vec2 uPx; out vec4 o;
 void main(){ float a=texture(uV,uv+vec2(uPx.x,0)).y-texture(uV,uv-vec2(uPx.x,0)).y, b=texture(uV,uv+vec2(0,uPx.y)).x-texture(uV,uv-vec2(0,uPx.y)).x;
  o=vec4((a-b)/(2.*DOM.x*uPx.x),0,0,1);} `;
 
+// FORCE: everything that pushes the gas around.
 const FORCE = HEAD + DOM + NOISE + `in vec2 uv; uniform sampler2D uV,uD,uC; uniform vec2 uPx; uniform float uDt,uT,uSd,uPow; out vec4 o;
 void main(){
+  // Gas carries its own motion along: look back to where this gas came from, and take the velocity from there.
   vec2 v=texture(uV,uv).xy; v=texture(uV,uv-v*uDt/DOM).xy;
   float y=texture(uD,uv).x; vec2 p=uv*DOM;
+  // Hot gas rises, and gas right at the wood gets a push to start it off.
   v.y+=uDt*(6.5*y*sqrt(uPow)); v.y=mix(v.y,max(v.y,1.25),smoothstep(.8,.97,y));
+  // Strengthen small swirls, which a coarse grid would otherwise blur away ("vorticity confinement").
   float c=texture(uC,uv).x;
   vec2 g=vec2(abs(texture(uC,uv+vec2(uPx.x,0)).x)-abs(texture(uC,uv-vec2(uPx.x,0)).x),abs(texture(uC,uv+vec2(0,uPx.y)).x)-abs(texture(uC,uv-vec2(0,uPx.y)).x));
   g/=length(g)+1e-3; v+=uDt*vec2(g.y,-g.x)*clamp(c,-60.,60.)*.11;
-  // draught: broad slow sway plus small eddies in the hot gas
+  // Draughts: a broad slow sway, then small eddies that act only on hot gas. The 17. sets how restless the flames are.
   v.x+=uDt*(.9*(ns(vec3(p.x*.7,p.y*.9-uT*.9,uT*.45+uSd))-.5));
   vec3 q=vec3(p*vec2(4.6,3.4)-vec2(0,uT*2.6),uT*1.3+uSd*3.); float e=.12;
   vec2 cn=vec2(ns(q+vec3(0,e,0))-ns(q-vec3(0,e,0)),-(ns(q+vec3(e,0,0))-ns(q-vec3(e,0,0))))/e;
   v+=uDt*cn*17.*smoothstep(.0,.3,y);
-  // cool air is drawn in from the sides, and the flue pulls the top together
+  // Air is drawn in from the sides, and the chimney pulls the tops of the flames together.
   v.x-=uDt*1.1*(p.x-1.6)*smoothstep(.4,1.6,p.y);
-  // steady column of hot air rising off the whole log pile: flames stretch upward in it instead of rolling into caps
+  // A steady column of hot air rises from the whole pile. Without it, flames curl over into mushroom shapes.
   float col=smoothstep(1.35,.55,abs(p.x-1.6)); float up=col*(1.35+1.25*smoothstep(.35,1.4,p.y))*sqrt(uPow);
   v.y+=max(up-v.y,0.)*min(uDt*9.,1.)*col; v.x*=1.-uDt*3.2*col;
+  // Friction (more in cool air), still air at the side edges, no flow through the floor, and a speed limit.
   v*=1.-uDt*mix(1.6,.35,smoothstep(0.,.2,y));
   float edge=smoothstep(0.,.05,uv.x)*smoothstep(1.,.95,uv.x); v.x*=edge; if(uv.y<uPx.y*2.) v.y=max(v.y,0.);
   o=vec4(clamp(v,-9.,9.),0,1);
 }`;
+// DIV: is more gas leaving this cell than entering it? Burning gas is told to expand, which plumps up the flames.
 const DIV = HEAD + DOM + `in vec2 uv; uniform sampler2D uV,uD; uniform vec2 uPx; out vec4 o;
 void main(){ float d=(texture(uV,uv+vec2(uPx.x,0)).x-texture(uV,uv-vec2(uPx.x,0)).x+texture(uV,uv+vec2(0,uPx.y)).y-texture(uV,uv-vec2(0,uPx.y)).y)/(2.*DOM.x*uPx.x);
  float y=texture(uD,uv).x; o=vec4(d-1.0*y*(.35+y),0,0,1);} `;
+// JAC: one round of solving for pressure. Each cell moves towards the average of its neighbours,
+// adjusted by DIV. The top and sides are open, so the pressure there is zero.
 const JAC = HEAD + DOM + `in vec2 uv; uniform sampler2D uP,uB; uniform vec2 uPx; out vec4 o;
 float P(vec2 q){ return (q.x<0.||q.x>1.||q.y>1.)?0.:texture(uP,q).x; }
 void main(){ float h=DOM.x*uPx.x; o=vec4((P(uv+vec2(uPx.x,0))+P(uv-vec2(uPx.x,0))+P(uv+vec2(0,uPx.y))+P(uv-vec2(0,uPx.y))-h*h*texture(uB,uv).x)*.25,0,0,1);} `;
+// GRAD: gas flows from high pressure to low. Subtracting that slope removes the bunching.
 const GRAD = HEAD + DOM + `in vec2 uv; uniform sampler2D uP,uV; uniform vec2 uPx; out vec4 o;
 void main(){ vec2 g=vec2(texture(uP,uv+vec2(uPx.x,0)).x-texture(uP,uv-vec2(uPx.x,0)).x,texture(uP,uv+vec2(0,uPx.y)).x-texture(uP,uv-vec2(0,uPx.y)).x)/(2.*DOM.x*uPx.x);
  o=vec4(texture(uV,uv).xy-g,0,1);} `;
 
-// x = how much of the flame's life is left (1 at the wood, 0 burnt out). Linear burn-down gives real tongue edges.
+// DYE: the flame itself. Output x is the life left; y is a cleaned-up copy used for measuring brightness.
+// Life falls at a steady rate instead of fading away gradually, which gives flames a definite edge and a tip.
+//
+// cr() reads a texture with smooth curves instead of straight lines (Catmull-Rom),
+// so the flames stay crisp as they are moved again and again.
 const DYE = HEAD + DOM + NOISE + `in vec2 uv; uniform sampler2D uV,uD; uniform vec2 uPx; uniform float uDt,uT,uSd,uPow,uFront; out vec4 o;
 float cr(sampler2D s,vec2 u){ vec2 sz=1./uPx,q=u*sz,t=floor(q-.5)+.5,f=q-t;
  vec2 w0=f*(-.5+f*(1.-.5*f)),w1=1.+f*f*(-2.5+1.5*f),w2=f*(.5+f*(2.-1.5*f)),w3=f*f*(-.5+.5*f),w=w1+w2;
@@ -303,14 +468,21 @@ float cr(sampler2D s,vec2 u){ vec2 sz=1./uPx,q=u*sz,t=floor(q-.5)+.5,f=q-t;
  float r=texture(s,vec2(b.x,a.y)).x*w.x*w0.y+texture(s,vec2(a.x,b.y)).x*w0.x*w.y+texture(s,b).x*w.x*w.y+texture(s,vec2(c.x,b.y)).x*w3.x*w.y+texture(s,vec2(b.x,c.y)).x*w.x*w3.y;
  float k=w.x*w0.y+w0.x*w.y+w.x*w.y+w3.x*w.y+w.x*w3.y; return r/k; }
 void main(){
+  // Look back along the flow to where this flame was a moment ago, and fetch it from there.
   vec2 p=uv*DOM; vec2 v=texture(uV,uv).xy; vec2 m=texture(uV,uv-.5*uDt*v/DOM).xy;
   float y=clamp(cr(uD,uv-uDt*m/DOM),0.,1.);
+  // Blur very slightly. This wears flames away from the outside, so they taper to a point.
   vec2 k3=uPx*3.; y=mix(y,.25*(texture(uD,uv-uDt*m/DOM+vec2(k3.x,0)).x+texture(uD,uv-uDt*m/DOM-vec2(k3.x,0)).x+texture(uD,uv-uDt*m/DOM+vec2(0,k3.y)).x+texture(uD,uv-uDt*m/DOM-vec2(0,k3.y)).x),.07);
-  float comb=ns(vec3(p.x*13.+uSd,p.y*2.6-uT*3.4,uT*.8));                    // uneven burning combs the tips into fine points
+  // Burn down. comb makes thin vertical strips burn faster, which splits the tips into fine points.
+  // Make these rates smaller for taller flames.
+  float comb=ns(vec3(p.x*13.+uSd,p.y*2.6-uT*3.4,uT*.8));
   y-=uDt*(.50+.45*ns(vec3(p*3.,uT*.7+uSd))+3.2*comb*comb*comb)/mix(.72,1.35,clamp(uPow*.62,0.,1.));
   float x=p.x-1.6, s=0.;
-  y=max(y-uDt*5.*smoothstep(.95,1.3,abs(x)),0.);      // starved of fuel beyond the ends of the logs
-  // a handful of burning spots along the logs, each flaring and dying on its own
+  y=max(y-uDt*5.*smoothstep(.95,1.3,abs(x)),0.);      // flames that drift past the ends of the logs die quickly
+  // New flame. Six burning spots sit along the logs, each flaring up and dying down on its own.
+  // uFront is 0 for the two sheets behind the front log, and 1 for the small flames in front of it.
+  //   cx, hh  where the spot is (it wanders)     wd  how wide it is
+  //   live    its slow flare plus quick flicker  a   how strongly it burns now (the outer ones are weaker)
   for(int i=0;i<6;i++){
     float k=float(i), id=k*7.31+uSd;
     float cx=(k-2.5)*(uFront<.5?.33:.27)+.26*(ns(vec3(id,uT*.16,2.))-.5);
@@ -322,11 +494,16 @@ void main(){
     s=max(s,a*(uFront<.5?1.:.74)*exp(-dot(q,q)));
   }
   y=max(y,s*min(1.,.55+.45*uPow));
+  // Fade out at the edges of the grid.
   y*=smoothstep(1.,.93,uv.y)*smoothstep(0.,.03,uv.x)*smoothstep(1.,.97,uv.x);
   o=vec4(y,smoothstep(.05,.5,y),0,1);
 }`;
 
-/* Compositor: relight the baked hearth with the flames as they are right now. */
+/* THE COMPOSITOR: puts the picture together, using the saved hearth and the fire as it is right now. */
+
+// This vertex shader first measures the fire. It reads heavily shrunken copies of the flame textures,
+// where one pixel is the average of a whole area. vL = brightness of the left, centre and right of the fire,
+// and of the ember bed. This is what makes the room flicker in step with the flames.
 const LITVS = HEAD + `out vec2 uv; flat out vec4 vL; uniform sampler2D uA,uB; uniform float uT;
 float S(sampler2D s,float x,float y){ return textureLod(s,vec2(x,y),6.).y; }
 void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=vec4(p*2.-1.,0,1);
@@ -334,76 +511,108 @@ void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=ve
   for(int i=0;i<4;i++){ float y=.26+.13*float(i);
     l+=S(uA,.27,y)+S(uA,.36,y); c+=S(uA,.45,y)+S(uA,.55,y); r+=S(uA,.64,y)+S(uA,.73,y); }
   for(int i=0;i<6;i++) b+=S(uB,.26+.096*float(i),.16);
+  // Mix in some of the overall average so that one side never goes completely dark.
   vec3 k=vec3(l,c,r); float a=(l+c+r)/3.; vL=vec4(.24+mix(k,vec3(a),.35)*1.0,.42+b*.45);
 }`;
 const COMP = HEAD + DOM + NOISE + CAM + `in vec2 uv; flat in vec4 vL; out vec4 o;
 uniform sampler2D uG0,uG1,uG2,uA,uB,uC; uniform float uT,uPow;
+// Flame colour by life left: deep red as it dies, through orange, to pale yellow-white when fresh.
 vec3 flameC(float y){ vec3 c=mix(vec3(1.,.075,.002),vec3(1.,.175,.010),smoothstep(.05,.45,y)); c=mix(c,vec3(1.,.36,.060),smoothstep(.25,.55,y)); return mix(c,vec3(1.,.66,.30),smoothstep(.45,.85,y)); }
+// Draws one sheet of flame standing at depth z. dep is the distance to the hearth at this pixel.
+// flip mirrors the sheet and off shifts it. Returns the colour and how solid the flame is.
 vec4 layer(sampler2D s,vec3 rd,float z,float dep,float flip,vec2 off,float seed){
+  // Where does this pixel's line of sight cross the sheet?
   float t=(z-RO.z)/rd.z; vec3 p=RO+rd*t; vec2 q=vec2(p.x*flip+1.6,p.y)+off;
+  // Wobble the lookup slightly, for detail finer than the simulation grid.
   vec2 w=vec2(ns(vec3(p.x*11.,p.y*6.5-uT*4.6,seed+uT*.8)),ns(vec3(p.x*10.+9.,p.y*6.-uT*4.4,seed+uT*.7)))-.5;
   vec2 u=(q+w*vec2(.015,.030))/DOM; if(u.y<0.||u.y>1.||u.x<0.||u.x>1.) return vec4(0);
+  // y is the life left here. g is how quickly it changes, which is large at the edges of a flame.
   float y=texture(s,u).x; vec2 g=vec2(texture(s,u+vec2(.006,0)).x-texture(s,u-vec2(.006,0)).x,texture(s,u+vec2(0,.01)).x-texture(s,u-vec2(0,.01)).x);
+  // Hide the flame where a log is in front of it.
   float vis=smoothstep(-.02,.09,dep-t);
+  // Faint streaks that rise with the flame, with slightly denser edges.
   float f1=ns(vec3(q.x*9.+w.x*2.5,q.y*2.2-uT*4.6+w.y,seed+uT*.9)), f2=ns(vec3(q.x*24.+w.x*4.,q.y*4.-uT*7.,seed+uT*1.4));
-  float str=.68+.50*smoothstep(.15,.85,f1*.68+f2*.32)+min(length(g)*.6,.22);   // folds and edges of the sheet are denser       // fine vertical striations
+  float str=.68+.50*smoothstep(.15,.85,f1*.68+f2*.32)+min(length(g)*.6,.22);
+  // e: brightness. The core is much brighter than the edges.
   float e=smoothstep(.015,.55,y); e*=(e*.75+.25)*(.45+1.5*y*y); e*=mix(1.,.72,smoothstep(.6,1.,y))*str;
-  float bs=(z>0.?exp(-pow((q.y-.24)/.10,2.))*.8:smoothstep(.42,.55,q.y)*smoothstep(.90,.64,q.y))*smoothstep(.02,.22,y)*smoothstep(.95,.40,y)*smoothstep(.08,.32,textureLod(s,u,3.).y);   // only around a live flame
+  // bs: the violet at the base, where the gas is just starting to burn. Shows only low down and beside a live flame.
+  // Change the .07 below for more or less violet.
+  float bs=(z>0.?exp(-pow((q.y-.24)/.10,2.))*.8:smoothstep(.42,.55,q.y)*smoothstep(.90,.64,q.y))*smoothstep(.02,.22,y)*smoothstep(.95,.40,y)*smoothstep(.08,.32,textureLod(s,u,3.).y);
   return vec4(flameC(y*(.92+.12*str))*e*(1.-.55*bs)+vec3(.20,.12,.56)*bs*.07,e)*vis;
 }
 void main(){
   vec2 px=gl_FragCoord.xy; vec3 rd=rayDir(px);
-  // heat shimmer on whatever is behind the fire
+  // Hot air bends light: shift the bricks behind the fire by a tiny, shimmering amount.
   float t0=(-.1-RO.z)/rd.z; vec3 hp=RO+rd*t0; float ht=textureLod(uA,vec2(hp.x+1.6,hp.y-.12)/DOM,4.).y;
   vec2 hz=(vec2(ns(vec3(hp.xy*vec2(13.,8.)-vec2(0,uT*5.),uT)),ns(vec3(hp.xy*vec2(12.,8.)-vec2(4.,uT*5.),uT+9.)))-.5)*min(ht*2.,1.)*.0032*smoothstep(.75,1.2,hp.y);
+  // Fetch the saved hearth, and work out which 3D point this pixel shows.
   vec4 g0=texture(uG0,uv+hz),g1=texture(uG1,uv+hz); vec2 g2=texture(uG2,uv).xy;
   float dep=g2.x; vec3 p=RO+rd*dep;
+  // Relight it: surface colour x light received x how bright each part of the fire is now.
+  // The flames give orange light, and the ember bed redder light.
   vec3 warm=vec3(1.,.40,.125);
   vec3 col=g0.rgb*((g1.x*vL.x+g1.y*vL.y+g1.z*vL.z)*warm*.76+g1.w*vL.w*vec3(1.,.30,.065)*.62);
   col+=g0.rgb*vec3(.0045,.006,.010)*g2.y*(1.+2.*smoothstep(.2,.4,p.z));                  // a dark room, not a black one
-  // embers breathe with the draught
+  // Embers. br and pulse are drifting noise that make patches slowly brighten and fade.
   float br=ns(vec3(p*5.)+vec3(0,uT*.22,uT*.33))*.75+ns(vec3(p*17.)+vec3(uT*.5,0,uT*.9))*.45;
   float pulse=.80+.45*smoothstep(.25,.75,ns(vec3(p*2.2)+vec3(uT*.12,-uT*.38,uT*.27)));
   float em=max(g0.a*(.50+1.05*br)*pulse-.10,0.);
-  float gw=em*em*2.1; gw=gw/(1.+.55*gw);                       // glows deep orange, never burns out to white
+  float gw=em*em*2.1; gw=gw/(1.+.55*gw);                       // levels off, so embers stay orange instead of turning white
+  // The .68 at the end is the overall strength of the glow.
   col+=mix(vec3(1.,.050,.003),vec3(1.,.135,.012),smoothstep(.35,1.25,em))*gw*.68;
+  // Three sheets of flame: far behind the logs, just behind the front log, and in front of it.
   vec4 a=layer(uC,rd,-.60,dep,-1.,vec2(.05,.0),3.)*.6, b=layer(uA,rd,-.24,dep,1.,vec2(0),1.), c=layer(uB,rd,.17,dep,1.,vec2(0),6.)*.62;
+  // Flames add light, and hide a little of what is behind them. The 3.6 is flame brightness.
   float op=clamp(a.a+b.a+c.a,0.,1.);
   col=col*(1.-.45*op)+(a.rgb+b.rgb+c.rgb)*3.6;
   o=vec4(min(col,vec3(40.)),1);
 }`;
 
+// SPARKS. Each spark is a tiny rectangle stretched along its direction of travel, like a streak in a photo.
+// aP = position and brightness, aV = velocity and size. Sparks go from orange to red as they cool.
+// Dead sparks are moved off the screen.
 const SPARKVS = HEAD + CAM + `layout(location=0) in vec4 aP; layout(location=1) in vec4 aV; out vec2 q; flat out vec3 vC; flat out float vD;
 void main(){ vec2 c=vec2(gl_VertexID&1,(gl_VertexID>>1)&1)*2.-1.; q=c;
   vec3 d=aP.xyz-RO; float z=dot(d,FW); vec2 s=vec2(d.x,dot(d,UP))/z/tanF(); vD=length(d);
   vec2 vs=vec2(aV.x,dot(aV.xyz,UP))/z/tanF()*.012; float l=length(vs)+1e-6; vec2 t=vs/l, n=vec2(-t.y,t.x); float w=.0021*aV.w;
   s+=t*c.x*(l+w)+n*c.y*w; s.x*=uRes.y/uRes.x; gl_Position=aP.w<=0.?vec4(2,2,2,1):vec4(s,0,1);
   float k=aP.w; vC=mix(vec3(1.,.13,.01),vec3(1.,.36,.07),k)*k*5.5; }`;
+// Soft round falloff. Skipped where a log or the grate is in front.
 const SPARKFS = HEAD + `in vec2 q; flat in vec3 vC; flat in float vD; uniform sampler2D uG2; uniform vec2 uRes; out vec4 o;
 void main(){ if(texture(uG2,gl_FragCoord.xy/uRes).x<vD-.03) discard; float a=max(0.,1.-dot(q,q)); o=vec4(vC*a*a,1);} `;
 
+// GLOW (bloom). DOWN shrinks the picture by half and blurs it. This is repeated six times. UPS enlarges each
+// copy and adds it to the next one up, which gives a wide, soft halo round bright areas.
 const DOWN = HEAD + `in vec2 uv; uniform sampler2D uS; uniform vec2 uPx; out vec4 o;
 void main(){ vec3 c=texture(uS,uv).rgb*4.; for(int i=0;i<4;i++) c+=texture(uS,uv+uPx*(vec2(i&1,i>>1)*2.-1.)).rgb; o=vec4(c/8.,1);} `;
 const UPS = HEAD + `in vec2 uv; uniform sampler2D uS; uniform vec2 uPx; uniform float uK; out vec4 o;
 void main(){ vec3 c=vec3(0); for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++) c+=texture(uS,uv+uPx*vec2(x,y)).rgb*float((2-abs(x))*(2-abs(y))); o=vec4(c/16.*uK,1);} `;
+// FINAL: turns the raw light values, which can be far brighter than a screen can show, into screen colours.
+// aces() is a film-like curve that rolls off bright areas gently instead of clipping them.
 const FINAL = HEAD + NOISE + `in vec2 uv; uniform sampler2D uS,uBl; uniform float uT,uFade; uniform vec2 uRes; out vec4 o;
 vec3 aces(vec3 x){ return clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14),0.,1.); }
 void main(){
-  vec2 u=(uv-.5)*.994+.5+.002*vec2(sin(uT*.011),cos(uT*.008));     // imperceptible drift, kind to OLED panels
+  vec2 u=(uv-.5)*.994+.5+.002*vec2(sin(uT*.011),cos(uT*.008));     // drifts too slowly to notice; helps avoid burn-in on OLED TVs
+  // Add the glow, darken the corners, apply the fade-in and the film curve, then the screen's gamma.
   vec3 c=texture(uS,u).rgb+texture(uBl,u).rgb*.050;
   vec2 v=(uv-.5)*vec2(1.,.85); c*=1.-.95*dot(v,v);
   c=aces(c*1.12*uFade); c=pow(c,vec3(1./2.2));
+  // A trace of film grain, which also hides visible steps in the dark gradients.
   float n=h13(vec3(gl_FragCoord.xy,fract(uT)*391.))+h13(vec3(gl_FragCoord.yx,fract(uT)*173.+9.))-1.;
   o=vec4(c+n*(1.3/255.+.010*(1.-c)*c),1); }`;
 
-/* -------------------------------------------------------------- plumbing */
+/* -------------------------------------------------------------- plumbing
+   Everything from here on is ordinary JavaScript. start() sets it all up and runs once. */
 
 const start = () => {
   if (!gl) return fail('This browser can’t draw the fire because it lacks WebGL 2. Try a current version of Chrome, Edge, Safari or Firefox.');
+  // The simulation needs textures that can hold fractions and values above 1, which not every device can draw to.
   if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float'))
     return fail('This device’s graphics chip can’t run the fire. Try a computer or a newer streaming stick.');
 
+  // Compile one shader.
   const compile = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  // Join a vertex and a fragment shader into a program, and look up its inputs so they can be set by name.
   const prog = (vs, fs) => {
     const p = gl.createProgram(), a = compile(gl.VERTEX_SHADER, vs), b = compile(gl.FRAGMENT_SHADER, fs);
     gl.attachShader(p, a); gl.attachShader(p, b); gl.linkProgram(p);
@@ -412,9 +621,11 @@ const start = () => {
     const u = {}; for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS) - 1; i >= 0; i--) { const n = gl.getActiveUniform(p, i); u[n.name] = [gl.getUniformLocation(p, n.name), n.type]; }
     return {p, u};
   };
+  // All the programs, compiled once.
   const P = {bake: prog(VS, BAKE), curl: prog(VS, CURL), force: prog(VS, FORCE), div: prog(VS, DIV), jac: prog(VS, JAC), grad: prog(VS, GRAD),
     dye: prog(VS, DYE), comp: prog(LITVS, COMP), spark: prog(SPARKVS, SPARKFS), down: prog(VS, DOWN), up: prog(VS, UPS), final: prog(VS, FINAL)};
 
+  // Create an empty texture. mip also reserves 6 smaller copies, used for averaging areas and for soft lookups.
   const tex = (w, h, {mip = false, near = false} = {}) => {
     const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
     gl.texStorage2D(gl.TEXTURE_2D, mip ? 7 : 1, gl.RGBA16F, w, h);
@@ -424,6 +635,7 @@ const start = () => {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     return t;
   };
+  // Something that can be drawn into: n textures of the same size, written at the same time.
   const target = (w, h, n = 1, opt) => {
     const t = Array.from({length: n}, () => tex(w, h, opt)), f = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, f);
@@ -432,9 +644,12 @@ const start = () => {
     gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
     return {f, t, w, h, free() { gl.deleteFramebuffer(f); t.forEach(x => gl.deleteTexture(x)); }};
   };
+  // A shader can't read and write the same texture, so moving data is kept in two: read r, write w, then swap.
   const pair = (w, h, opt) => { let a = target(w, h, 1, opt), b = target(w, h, 1, opt); return {get r() { return a; }, get w() { return b; }, swap() { [a, b] = [b, a]; }}; };
 
   const quadVAO = gl.createVertexArray();
+  // Select a program, where to draw (null means the screen), and its inputs.
+  // Inputs that the program doesn't have are ignored, so callers can pass a common set.
   const use = (pr, dst, un) => {
     gl.useProgram(pr.p); gl.bindFramebuffer(gl.FRAMEBUFFER, dst ? dst.f : null);
     gl.viewport(0, 0, dst ? dst.w : canvas.width, dst ? dst.h : canvas.height);
@@ -446,15 +661,22 @@ const start = () => {
       else gl.uniform1f(loc, v);
     }
   };
+  // Run a program over every pixel of dst.
   const pass = (pr, dst, un) => { use(pr, dst, un); gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLES, 0, 3); };
 
   /* -------------------------------------------------------------- state */
+  // PASSES: how many passes are averaged for the hearth.
+  // HEIGHTS: picture heights to try, sharpest first. Slow devices move down the list.
   const PASSES = 56, HEIGHTS = [1080, 900, 800, 600, 480];
+  // level: position in HEIGHTS. W, H: picture size. G: the saved hearth. hdr: the picture before final colours.
+  // baked: how many passes are done.
   let level = 0, W = 0, H = 0, G, hdr, bloom = [], baked = 0;
+  // The viewer's settings, remembered between visits. power is flame size, from .4 to 1.6.
   let power = 1, volume = .7, muted = false;
   try { const s = JSON.parse(localStorage.getItem('fireplace') || '{}'); if (s.power >= .4 && s.power <= 1.6) power = s.power; if (s.volume >= 0 && s.volume <= 1) volume = s.volume; } catch {}
   const save = () => { try { localStorage.setItem('fireplace', JSON.stringify({power, volume})); } catch {} };
 
+  // Choose the picture size for this window, rebuild everything that depends on it, and start the bake again.
   const resize = () => {
     const dpr = window.devicePixelRatio || 1, cw = Math.max(1, innerWidth * dpr), ch = Math.max(1, innerHeight * dpr);
     const k = Math.min(1, HEIGHTS[level] / ch, HEIGHTS[level] * 2 / cw), w = Math.max(16, Math.round(cw * k)), h = Math.max(16, Math.round(ch * k));
@@ -465,8 +687,11 @@ const start = () => {
     for (let i = 1; i <= 6; i++) bloom.push(target(Math.max(2, w >> i), Math.max(2, h >> i)));
     baked = 0;
   };
+  // Wait until the window has stopped changing before rebuilding.
   let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(resize, 150); });
 
+  // Do one more pass of the hearth and blend it into the average so far: the 1st counts fully, the 2nd for a half,
+  // the 3rd for a third, and so on. It starts grainy, clears within a second or two, then costs nothing.
   const bake = () => {
     if (baked >= PASSES) return;
     gl.enable(gl.BLEND); gl.blendColor(0, 0, 0, 1 / (baked + 1)); gl.blendFunc(gl.CONSTANT_ALPHA, gl.ONE_MINUS_CONSTANT_ALPHA);
@@ -474,10 +699,14 @@ const start = () => {
   };
 
   /* --------------------------------------------------------------- fire */
+  // Grid sizes. Motion can be coarse; the flame itself needs more detail.
   const VW = 256, VH = 160, DW = 768, DH = 480;
+  // One sheet of fire. v velocity, p pressure, c spin, b divergence, d flame life.
   const makeSim = (seed, front) => ({seed, front, v: pair(VW, VH), p: pair(VW, VH), c: target(VW, VH), b: target(VW, VH), d: pair(DW, DH, {mip: true})});
+  // Sheet 0: just behind the front log. Sheet 1: small flames in front. Sheet 2: far back.
   const sims = [makeSim(11.3, 0), makeSim(47.9, 1), makeSim(83.1, 0)];
   const vp = [1 / VW, 1 / VH], dp = [1 / DW, 1 / DH];
+  // Move one sheet forward by one time step. The steps are explained above the CURL shader.
   const step = (s, dt, T, pw) => {
     const base = {uPx: vp, uDt: dt, uT: T, uSd: s.seed, uPow: pw, uFront: s.front};
     pass(P.curl, s.c, {...base, uV: s.v.r.t[0]});
@@ -488,19 +717,24 @@ const start = () => {
     pass(P.dye, s.d.w, {...base, uPx: dp, uV: s.v.r.t[0], uD: s.d.r.t[0]}); s.d.swap();
   };
 
-  /* ------------------------------------------------------------- sparks */
+  /* ------------------------------------------------------------- sparks
+     A fixed pool of 140 sparks, moved here in JavaScript. A spark with life <= 0 is free to be reused. */
   const NS = 140, sp = Array.from({length: NS}, () => ({life: 0})), spData = new Float32Array(NS * 8);
+  // The memory that hands the sparks to the graphics chip: 8 numbers for each one.
   const spBuf = gl.createBuffer(), spVAO = gl.createVertexArray();
   gl.bindVertexArray(spVAO); gl.bindBuffer(gl.ARRAY_BUFFER, spBuf); gl.bufferData(gl.ARRAY_BUFFER, spData.byteLength, gl.DYNAMIC_DRAW);
   for (let i = 0; i < 2; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, i * 16); gl.vertexAttribDivisor(i, 1); }
   gl.bindVertexArray(null);
+  // A random number between b and a. Used by the sparks and the sound.
   const rnd = (a = 1, b = 0) => b + Math.random() * (a - b);
+  // Throw out n sparks from position x along the logs. kick is how hard.
   const burst = (n, x = rnd(.6, -.6), kick = 1) => {
     for (const s of sp) { if (n <= 0) break; if (s.life > 0) continue; n--;
       const a = rnd(6.283);
       Object.assign(s, {x: x + rnd(.06, -.06), y: rnd(.62, .3), z: rnd(.22, -.2), vx: Math.cos(a) * rnd(.9) * kick, vy: rnd(2.4, .7) * kick, vz: Math.sin(a) * .5 * kick,
         life: 1, rate: 1 / rnd(1.9, .5), size: rnd(1.25, .6), ph: rnd(100)}); }
   };
+  // Move the sparks: they rise, slow down in the air, flutter, flicker and die.
   const sparks = (dt, T) => {
     sp.forEach((s, i) => {
       if (s.life > 0) {
@@ -514,34 +748,43 @@ const start = () => {
   };
 
   /* -------------------------------------------------------------- sound
-     Only discrete crackles and pops in a small, soft room: no continuous roar or hiss. */
+     Only separate crackles and pops, with silence between them. There is deliberately no background roar.
+     Every sound takes this route: snap -> left/right position -> pops -> (+ a little echo) -> master volume -> speakers */
+  // ac: the browser's audio engine. master: overall volume. pops: where all sounds meet. noiseBuf: a second of noise.
   let ac, master, pops, noiseBuf;
+  // Squaring the volume makes the steps sound even to the ear. The change glides, to avoid a click.
   const setVol = () => { if (ac) master.gain.setTargetAtTime(muted ? 0 : volume * volume * 1.5, ac.currentTime, .08); };
+  // Start the sound. Browsers allow this only after a click or key press, so the controls call it.
   const audio = () => {
     if (ac) { if (ac.state !== 'running') ac.resume().catch(() => {}); return; }
     const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
     ac = new AC(); const sr = ac.sampleRate; ac.resume().catch(() => {});
     master = ac.createGain(); master.gain.value = 0;
     const cut = ac.createBiquadFilter(); cut.type = 'highpass'; cut.frequency.value = 220; master.connect(cut); cut.connect(ac.destination);   // keeps TV subwoofers quiet
+    // White noise: the raw material for every crackle.
     noiseBuf = ac.createBuffer(1, sr, sr); { const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
+    // A short, soft echo, as if in a small room: noise that dies away in about a fifth of a second.
     const ir = ac.createBuffer(2, sr * .22, sr); for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / sr * 28); }
     const rev = ac.createConvolver(), wet = ac.createGain(); rev.buffer = ir; wet.gain.value = .16;
     pops = ac.createGain(); pops.connect(master); pops.connect(rev).connect(wet).connect(master);
     setVol();
   };
+  // Places a sound left (-1) to right (1).
   const out = x => { if (!ac.createStereoPanner) return pops; const p = ac.createStereoPanner(); p.pan.value = Math.max(-1, Math.min(1, x)); p.connect(pops); return p; };
-  // a dry snap: a few milliseconds of filtered noise
+  // The basic snap: a few thousandths of a second of noise.
+  //   at when, g loudness, f pitch, dur length, q how pure the pitch is, to where to send it
   const snap = (at, g, f, dur, q, to) => {
     const s = ac.createBufferSource(), fl = ac.createBiquadFilter(), ga = ac.createGain();
     s.buffer = noiseBuf; fl.type = 'bandpass'; fl.frequency.value = f; fl.Q.value = q;
     ga.gain.setValueAtTime(g, at); ga.gain.exponentialRampToValueAtTime(.0002, at + dur);
     s.connect(fl).connect(ga).connect(to); s.start(at, rnd(.8), dur + .01);
   };
+  // One small crackle, with random pitch and length so that no two are the same.
   const tick = (loud, x) => {
     if (!ac || ac.state !== 'running') return;
     snap(ac.currentTime + rnd(.02, .003), loud, rnd(6000, 1800), rnd(.012, .003), rnd(2.2, .8), out(x));
   };
-  // a pop: a snap, the woody knock of the log, then a few splinters
+  // A pop: a louder snap, the woody knock of the log (a very short falling note), then a few splinters.
   const pop = (loud, x) => {
     if (!ac || ac.state !== 'running') return;
     const t = ac.currentTime + .005, to = out(x), f = rnd(1150, 520);
@@ -550,23 +793,32 @@ const start = () => {
     g.gain.setValueAtTime(loud * .34, t); g.gain.exponentialRampToValueAtTime(.0002, t + rnd(.045, .022)); o.connect(g).connect(to); o.start(t); o.stop(t + .06);
     for (let i = Math.round(rnd(5, 1)), a = t; i > 0; i--) { a += rnd(.09, .012); snap(a, loud * rnd(.4, .08), rnd(6200, 2400), rnd(.008, .003), 1.5, to); }
   };
+  // When each kind of sound is next due.
   let nextCrack = 1, nextPop = 3, nextPat = 0, flurry = 0, spot = 0;
+  // Decides when to make a sound. Called 60 times a second. Bigger flames crackle and pop more often.
   const crackle = T => {
-    if (T > nextPat) {                                    // steady light patter: never more than a fraction of a second apart
+    if (T > nextPat) {                                    // a steady, quiet patter underneath
       tick(.055 + .13 * Math.random(), rnd(.6, -.6)); nextPat = T + rnd(.24, .07) / Math.sqrt(power);
     }
+    // Louder crackles on top, in little runs that come from one spot in the logs.
     if (T > nextCrack) {
       tick(.09 + .36 * Math.pow(Math.random(), 1.9), spot + rnd(.12, -.12));
-      if (flurry-- > 0) nextCrack = T + .02 + .11 * Math.random();                      // little run of crackles from one spot
+      if (flurry-- > 0) nextCrack = T + .02 + .11 * Math.random();
       else { flurry = Math.round(rnd(9, 3)); spot = rnd(.55, -.55); nextCrack = T + rnd(.5, .2) / Math.sqrt(power); }
       if (Math.random() < .03) burst(1);
     }
+    // Pops, each with a burst of sparks from the same place.
+    // rnd(6.4, 2) is the gap in seconds: raise the numbers for fewer pops.
     if (T > nextPop) { const x = rnd(.6, -.6); pop(rnd(.75, .35), x); burst(Math.round(rnd(14, 3)), x, rnd(1.4, .9)); nextPop = T + rnd(6.4, 2) / power; }
   };
 
   /* --------------------------------------------------------------- loop */
+  // last: time of the previous frame. acc: time waiting to be simulated. T: the fire's own clock.
+  // born: seconds since the start, for the fade-in. The rest belongs to tune().
   let last = 0, acc = 0, T = 20, born = 0, times = [], before = 0, settled = false;
-  const tune = ms => {                      // drop resolution only if that really makes it smoother (a 30 Hz TV stays sharp)
+  // Checks the speed once the hearth is finished. If it is slow, try a smaller picture.
+  // If that doesn't help, go back up: a TV running at 30 pictures a second is not a slow device.
+  const tune = ms => {
     if (settled || baked < PASSES || ms > 200) return;
     times.push(ms); if (times.length < 100) return;
     const m = times.sort((a, b) => a - b)[60]; times = [];
@@ -577,33 +829,45 @@ const start = () => {
     } else settled = true;
   };
   const DT = 1 / 60;
+  // Move everything forward by 1/60 second. pw lets the fire slowly grow and settle by itself.
   const advance = () => { T += DT; const pw = power * (.93 + .13 * Math.sin(T * .21) + .09 * Math.sin(T * .53 + 1)); for (const s of sims) step(s, DT, T, pw); sparks(DT, T); crackle(T); };
+  // Draw one picture.
   const draw = () => {
     for (const s of sims) { gl.bindTexture(gl.TEXTURE_2D, s.d.r.t[0]); gl.generateMipmap(gl.TEXTURE_2D); }
+    // The loop above refreshed the shrunken copies of the flames. Now combine the hearth and the fire.
     const A = sims[0].d.r.t[0], B = sims[1].d.r.t[0];
     pass(P.comp, hdr, {uRes: [W, H], uG0: G.t[0], uG1: G.t[1], uG2: G.t[2], uA: A, uB: B, uC: sims[2].d.r.t[0], uT: T, uPow: power});
+    // Sparks, added on top as extra light.
     use(P.spark, hdr, {uRes: [W, H], uG2: G.t[2]});
     gl.bindVertexArray(spVAO); gl.bindBuffer(gl.ARRAY_BUFFER, spBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, spData);
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, NS); gl.disable(gl.BLEND);
+    // Glow: shrink step by step, then add back up.
     let src = hdr; for (const b of bloom) { pass(P.down, b, {uS: src.t[0], uPx: [1 / src.w, 1 / src.h]}); src = b; }
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
     for (let i = bloom.length - 1; i > 0; i--) pass(P.up, bloom[i - 1], {uS: bloom[i].t[0], uPx: [1 / bloom[i].w, 1 / bloom[i].h], uK: 1});
     gl.disable(gl.BLEND);
+    // Finish the colours and put it on the screen, fading in over the first 2.8 seconds.
     const f = Math.min(1, born / 2.8); pass(P.final, null, {uS: hdr.t[0], uBl: bloom[0].t[0], uRes: [W, H], uT: T, uFade: f * f * (3 - 2 * f)});
   };
+  // Runs for every screen refresh. The simulation always moves in steps of 1/60 second, so the fire burns at the
+  // same speed on any screen. After a long pause it skips ahead instead of trying to catch up.
   const frame = now => {
     requestAnimationFrame(frame);
     const ms = now - last; last = now; const dt = Math.min(.05, ms / 1000); born += dt; tune(ms);
     bake(); acc += dt; let n = 0; while (acc >= DT * .98 && n++ < 3) { acc -= DT; advance(); } if (acc > DT) acc = 0; acc = Math.max(acc, 0);
     draw();
   };
+  // If the graphics chip is reset (after sleep, for example), reload and start again.
   canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); setTimeout(() => location.reload(), 1500); });
 
   /* ----------------------------------------------------------- controls */
   let lvT, idT, lock;
+  // Briefly show a message at the top of the screen.
   const say = s => { const l = $('level'); l.textContent = s; l.style.opacity = 1; clearTimeout(lvT); lvT = setTimeout(() => l.style.opacity = 0, 1600); };
+  // Ask the device not to go to sleep. Browsers drop this when the page is hidden, so ask again on return.
   const awake = async () => { try { if (!lock && navigator.wakeLock) { lock = await navigator.wakeLock.request('screen'); lock.addEventListener('release', () => lock = null); } } catch {} };
   document.addEventListener('visibilitychange', () => { if (!document.hidden) awake(); });
+  // Full screen on or off. The webkit names are for Safari.
   const isFull = () => document.fullscreenElement || document.webkitFullscreenElement;
   const full = () => {
     const d = document.documentElement, rq = d.requestFullscreen || d.webkitRequestFullscreen;
@@ -611,11 +875,14 @@ const start = () => {
     else if (rq) try { const r = rq.call(d, {navigationUI: 'hide'}); if (r && r.catch) r.catch(() => {}); } catch {}
   };
   let begun = false;
+  // Enter or a click: start the sound, hide the instructions and switch full screen.
   const begin = toggle => { audio(); awake(); $('hint').className = 'gone'; if (toggle || !begun) full(); begun = true; };
+  // Hide the mouse pointer after 2.5 seconds without movement.
   const idle = () => { document.body.classList.remove('idle'); clearTimeout(idT); idT = setTimeout(() => document.body.classList.add('idle'), 2500); };
   addEventListener('pointermove', idle); idle();
   addEventListener('click', () => begin(true));
   addEventListener('keydown', e => {
+    // Leave browser shortcuts such as Cmd+R alone.
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const k = e.key;
     if (k === 'Enter' || k === ' ' || k === 'f' || k === 'F') { if (e.repeat) return; begin(true); }
@@ -627,11 +894,14 @@ const start = () => {
   });
   setTimeout(() => $('hint').className = 'gone', 12000);
 
+  // --- Go: set up the picture, run the fire for 1.5 seconds unseen, then start the loop.
   resize(); awake();
-  for (let i = 0; i < 90; i++) advance();       // already burning when the picture fades in
+  for (let i = 0; i < 90; i++) advance();       // so it is already burning when the picture fades in
   requestAnimationFrame(t => { last = t; frame(t); });
+  // For testing from the browser console, for example fire.info() or fire.burst(30).
   window.fire = {info: () => ({W, H, level, baked, settled, power, volume, audio: ac && ac.state, err: gl.getError()}), burst, sound: () => ({ac, master})};
 };
+// Run it. If anything goes wrong, show a readable message instead of a black screen.
 try { start(); } catch (e) { console.error(e); fail('The fire couldn’t start on this device. ' + String(e.message).slice(0, 200)); }
 }
 </script>
